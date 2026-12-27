@@ -55,6 +55,14 @@ dmypy.json
 # Local user config (paths, models — keep example JSON in repo)
 second_brain_user.json
 
+# Runtime session & search state (created when vault_path defaults to repo dir)
+.agent_history.json
+.agent_input_history
+.agent_sessions/
+.agent_search_index.json
+.agent_search_index.sqlite3
+*.tmp
+
 # Optional: local env files
 .env
 .env.*

@@ -5,16 +5,16 @@ Runtime application context — wires user config, immutable defaults, and clien
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional
-
-from ollama import Client
+from typing import TYPE_CHECKING, Any
 
 from brain.core.defaults import AppDefaults
 from brain.core.user_config import UserConfig
 
 if TYPE_CHECKING:
+    from ollama import Client
     from rich.console import Console
 
     from brain.repl.display import ReplDisplaySink
@@ -32,7 +32,6 @@ class ApplicationContext:
     latex_pairs: tuple[tuple[str, str], ...]
     channel_leak: re.Pattern[str]
     console: Console | None = None
-    config_source: str = ''
     vision_model_override: str = ''
     vault_path_defaulted: bool = False
     # Context-window size fetched from Ollama at startup (0 = unknown / not fetched).
@@ -45,8 +44,6 @@ class ApplicationContext:
     last_thinking_streamed_to_tty: bool = False
     # True after the Reasoning panel was committed for the current tool-loop turn.
     thinking_committed_this_turn: bool = False
-    # True when the interactive REPL uses prompt_toolkit (affects answer rendering).
-    repl_line_editor: bool = False
     # Terminal width last measured by the REPL layout (safe from worker threads).
     repl_terminal_columns: int = 0
     # True from user submit until the full agent turn finishes (final answer).
@@ -57,21 +54,21 @@ class ApplicationContext:
     repl_display: ReplDisplaySink | None = None
     # True during ``--print`` one-shot CLI (no interactive REPL).
     print_mode: bool = False
-    # Single-owner display layer (REPL, print mode, or null before startup).
+    # Single-owner display layer (REPL, Rich, plain TTY, or null before startup).
     display: Any = None
 
 
-_CTX: Optional[ApplicationContext] = None
+_ACTIVE_CONTEXT: ApplicationContext | None = None
 
 
 def get_context() -> ApplicationContext:
     """Return the active context (must call ``bootstrap`` first)."""
-    if _CTX is None:
+    if _ACTIVE_CONTEXT is None:
         raise RuntimeError('ApplicationContext not initialised; call bootstrap() first')
-    return _CTX
+    return _ACTIVE_CONTEXT
 
 
 def set_context(ctx: ApplicationContext) -> None:
     """Install context (used by ``bootstrap``)."""
-    global _CTX
-    _CTX = ctx
+    global _ACTIVE_CONTEXT
+    _ACTIVE_CONTEXT = ctx

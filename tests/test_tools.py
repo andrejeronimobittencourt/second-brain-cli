@@ -62,8 +62,8 @@ class TestReadNote:
 
     def test_read_slice_start_beyond_end(self, ctx, vault):
         (vault / 'Tiny.md').write_text('one\n', encoding='utf-8')
-        msg = _ok(read_note('Tiny', start_line=99, max_lines=5))
-        assert 'one' in msg
+        msg = _err(read_note('Tiny', start_line=99, max_lines=5))
+        assert 'exceeds note length' in msg
 
 
 class TestCreateNote:
@@ -164,7 +164,7 @@ class TestMoveNote:
 
     def test_move_conflict(self, ctx, vault):
         _ok(create_note('Deep Note', 'dup', folder=''))
-        msg = _err(move_note('Deep Note', 'Subfolder'))
+        msg = _err(move_note('Deep Note.md', 'Subfolder'))
         assert 'already exists' in msg
 
     def test_move_requires_existing_folder(self, ctx):
@@ -193,16 +193,24 @@ class TestSearchNotes:
         msg = _ok(search_notes('Deep Note'))
         assert 'filename match' in msg
 
-    def test_search_multiple_matches_per_file(self, ctx, vault):
+    def test_search_filename_match_also_returns_body_hits(self, ctx, vault):
+        (vault / 'Deep Note.md').write_text('# Deep Note\nDeep Note body line.\n', encoding='utf-8')
+        from brain.vault.catalog import get_vault_catalog
+        get_vault_catalog().invalidate()
+        msg = _ok(search_notes('Deep Note'))
+        assert 'filename match' in msg
+        assert 'line 1' in msg
+
+    def test_search_multiple_matches_per_file_no_cap(self, ctx, vault):
         (vault / 'Multi.md').write_text(
-            'line1 keyword\nline2\nline3 keyword\nline4\nline5 keyword\n',
+            'line1 keyword\nline2\nline3 keyword\nline4\nline5 keyword\nline6 keyword\n',
             encoding='utf-8',
         )
         from brain.vault.catalog import get_vault_catalog
         get_vault_catalog().invalidate()
         msg = _ok(search_notes('keyword'))
         lines = [ln for ln in msg.splitlines() if 'keyword' in ln and 'Multi' in ln]
-        assert len(lines) == 3
+        assert len(lines) == 4
 
 
 class TestGetBacklinks:
@@ -269,6 +277,13 @@ class TestSearchByTag:
     def test_no_matches(self, ctx):
         msg = _ok(search_by_tag('nonexistent_tag'))
         assert 'No notes found' in msg
+
+    def test_inline_and_nested_tags(self, ctx, vault):
+        (vault / 'Cards.md').write_text('#flashcards/math\n\n2+2::4\n', encoding='utf-8')
+        from brain.vault.catalog import get_vault_catalog
+        get_vault_catalog().invalidate()
+        assert 'Cards.md' in _ok(search_by_tag('#flashcards'))
+        assert 'Cards.md' in _ok(search_by_tag('flashcards/math'))
 
 
 class TestActiveVisionModel:

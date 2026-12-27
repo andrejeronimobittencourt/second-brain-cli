@@ -6,12 +6,10 @@ import logging
 import sys
 from typing import Any
 
-from brain.ui import render as ui
 from brain.core.context import get_context
 from brain.core.messages import msg_to_dict
 from brain.core.retry import retry_call
 from brain.core.sanitize import extract_display_thinking, sanitize_assistant_text
-from brain.core.streaming import merge_stream_content
 from brain.core.truncate import truncate_for_model
 from brain.repl.display_port import (
     PlainTtyDisplayPort,
@@ -20,6 +18,7 @@ from brain.repl.display_port import (
     active_display_port,
     set_display_port,
 )
+from brain.ui import render as ui
 from brain.vault.tools import TOOL_LIST
 
 logger = logging.getLogger(__name__)
@@ -36,33 +35,37 @@ def _stream_text_deltas(msg: Any) -> tuple[str, str]:
     if msg is None:
         return '', ''
     if hasattr(msg, 'content'):
-        c_raw = msg.content
+        content_raw = msg.content
     elif isinstance(msg, dict):
-        c_raw = msg.get('content')
+        content_raw = msg.get('content')
     else:
-        c_raw = ''
-    c = c_raw if isinstance(c_raw, str) else (str(c_raw) if c_raw is not None else '')
+        content_raw = ''
+    content = (
+        content_raw
+        if isinstance(content_raw, str)
+        else (str(content_raw) if content_raw is not None else '')
+    )
+
     if hasattr(msg, 'thinking'):
-        t_raw = getattr(msg, 'thinking', None)
+        thinking_raw = getattr(msg, 'thinking', None)
     elif isinstance(msg, dict):
-        t_raw = msg.get('thinking')
+        thinking_raw = msg.get('thinking')
     else:
-        t_raw = ''
-    t = t_raw if isinstance(t_raw, str) else (str(t_raw) if t_raw is not None else '')
-    return c, t
+        thinking_raw = ''
+    thinking = (
+        thinking_raw
+        if isinstance(thinking_raw, str)
+        else (str(thinking_raw) if thinking_raw is not None else '')
+    )
+    return content, thinking
 
 
 def _raw_tool_calls(msg: Any) -> Any:
     """Return ``tool_calls`` from a chunk message, or ``None`` if absent / empty."""
     if msg is None:
         return None
-    if isinstance(msg, dict):
-        tc = msg.get('tool_calls')
-    else:
-        tc = getattr(msg, 'tool_calls', None)
-    if not tc:
-        return None
-    return tc
+    tool_calls = msg.get('tool_calls') if isinstance(msg, dict) else getattr(msg, 'tool_calls', None)
+    return tool_calls if tool_calls else None
 
 
 def reset_thinking_display_state() -> None:
@@ -131,46 +134,23 @@ def finalize_assistant_answer(
 
 
 def _sanitize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip lone surrogates from message content strings before JSON encoding.
-
-    Lone surrogates (e.g. ``\\udcc2``) arise when file bytes invalid in the
-    declared encoding are read under the ``'surrogateescape'`` handler; they
-    propagate silently until ``httpx`` tries to JSON-encode them.
-    ``_read_vault_text`` avoids this at the source; this is the safety net.
-    """
-    out: list[dict[str, Any]] = []
+    """Strip lone surrogates from message content strings before JSON encoding."""
+    sanitized: list[dict[str, Any]] = []
     for msg in messages:
         content = msg.get('content')
         if isinstance(content, str) and any('\uD800' <= ch <= '\uDFFF' for ch in content):
             msg = {**msg, 'content': content.encode('utf-8', errors='replace').decode('utf-8')}
-        out.append(msg)
-    return out
+        sanitized.append(msg)
+    return sanitized
 
 
 def truncate_tool_result(text: str) -> str:
-    ctx = get_context()
-    lim = ctx.defaults.limits
+    limits = get_context().defaults.limits
     return truncate_for_model(
         text,
-        max_lines=lim.max_tool_result_lines,
-        max_bytes=lim.max_tool_result_bytes,
+        max_lines=limits.max_tool_result_lines,
+        max_bytes=limits.max_tool_result_bytes,
     )
-
-
-def _turn_has_tool_results(messages: list[dict[str, Any]]) -> bool:
-    """Return True when the current user turn already includes tool output."""
-    for msg in reversed(messages):
-        role = msg.get('role')
-        if role == 'user':
-            return False
-        if role == 'tool':
-            return True
-    return False
-
-
-def _present_thinking_before_answer(raw_thinking: str) -> None:
-    """Stream filtered reasoning immediately before the answer panel."""
-    ui.reveal_thinking_before_answer(raw_thinking)
 
 
 def agent_chat(
@@ -179,18 +159,13 @@ def agent_chat(
     *,
     stream_answers: bool = False,
     print_mode: bool = False,
-    live_thinking: bool | None = None,
 ) -> tuple[Any, bool, bool]:
     """Call Ollama with streaming.
 
     Returns ``(response, was_streamed, assistant_content_echoed_to_stdout)``.
 
-    When ``stream_answers`` is True, assistant ``content`` deltas are written
-    live as plain text. Otherwise Rich mode buffers until ``print_agent``.
-
     The wait indicator starts **before** ``Client.chat`` returns: some Ollama
     stacks answer with a complete dict (non-streaming) while ``stream=True``,
-    especially after long tool turns — that call blocks with no chunk iterator,
     so the spinner must cover the whole HTTP wait, not only the stream loop.
     """
     ctx = get_context()
@@ -207,25 +182,24 @@ def agent_chat(
     repl_active = ctx.repl_display is not None
     use_rich = repl_active or isinstance(port, (ReplDisplayPort, RichConsoleDisplayPort))
     live_stream = stream_answers and (use_rich or print_mode or repl_active)
-    if live_thinking is None:
-        live_thinking = False
-    wait_msg = (
+    wait_message = (
         ctx.defaults.ui.cli_generation_wait_message_think
         if think
         else ctx.defaults.ui.cli_generation_wait_message
     )
-    wait = ui.generation_wait_start(wait_msg)
+    wait = ui.generation_wait_start(wait_message)
     wait_open = True
     final: Any = None
     streamed_any = False
     content_echoed_to_tty = False
-    content_running = ''
-    thinking_running = ''
-    thinking_displayed_prefix = ''
+    content_chunks: list[str] = []
+    thinking_chunks: list[str] = []
+    has_non_whitespace_content = False
+    has_non_whitespace_thinking = False
     last_tool_calls: Any = None
     tool_round = False
-    visible_stream_started = False
     reset_thinking_display_state()
+
     try:
         def _start_chat() -> Any:
             try:
@@ -248,90 +222,71 @@ def agent_chat(
         for chunk in resp:
             final = chunk
             msg = _chunk_message(chunk)
-            c_piece, t_piece = _stream_text_deltas(msg)
-            tc = _raw_tool_calls(msg)
-            if tc:
-                last_tool_calls = tc
+            content_piece, thinking_piece = _stream_text_deltas(msg)
+            tool_calls = _raw_tool_calls(msg)
+            if tool_calls:
+                last_tool_calls = tool_calls
                 tool_round = True
                 if ui.answer_stream_is_active():
                     ui.cancel_answer_stream()
                 discard_thinking_display()
-            if c_piece:
-                content_running = merge_stream_content(content_running, c_piece)
-                if live_stream and not tool_round and content_running.strip():
+
+            if content_piece:
+                content_chunks.append(content_piece)
+                if content_piece.strip():
+                    has_non_whitespace_content = True
+                if live_stream and not tool_round and has_non_whitespace_content:
                     if wait_open:
                         wait.finish()
                         wait_open = False
-                    visible_stream_started = True
                     if (
                         think
                         and not print_mode
                         and not port.has_committed_thinking()
-                        and thinking_running.strip()
-                        and not ui.thinking_stream_is_active()
+                        and has_non_whitespace_thinking
                     ):
-                        _present_thinking_before_answer(thinking_running)
-                    elif (
-                        think
-                        and not port.has_committed_thinking()
-                        and thinking_running.strip()
-                        and ui.thinking_stream_is_active()
-                    ):
+                        full_thinking = ''.join(thinking_chunks)
+                        if not ui.thinking_stream_is_active():
+                            ui.reveal_thinking_before_answer(full_thinking)
                         commit_thinking_display(
-                            thinking_running,
+                            full_thinking,
                             think=think,
                             print_mode=print_mode,
                         )
                     if not ui.answer_stream_is_active():
                         plain = print_mode or isinstance(port, PlainTtyDisplayPort)
                         ui.begin_answer_stream(plain=plain)
-                    ui.write_answer_delta(c_piece)
+                    ui.write_answer_delta(content_piece)
                     content_echoed_to_tty = True
                 elif isinstance(port, PlainTtyDisplayPort) and not repl_active:
                     if wait_open:
                         wait.finish()
                         wait_open = False
-                    visible_stream_started = True
-                    sys.stdout.write(c_piece)
+                    sys.stdout.write(content_piece)
                     sys.stdout.flush()
                     content_echoed_to_tty = True
                 streamed_any = True
-            if t_piece:
-                thinking_running = merge_stream_content(thinking_running, t_piece)
+
+            if thinking_piece:
+                thinking_chunks.append(thinking_piece)
+                if thinking_piece.strip():
+                    has_non_whitespace_thinking = True
                 streamed_any = True
-                if (
-                    live_thinking
-                    and not tool_round
-                    and not _turn_has_tool_results(messages)
-                    and not port.has_committed_thinking()
-                ):
-                    previous = thinking_displayed_prefix
-                    thinking_displayed_prefix = ui.sync_thinking_display_stream(
-                        thinking_running,
-                        displayed_prefix=thinking_displayed_prefix,
-                    )
-                    if (
-                        thinking_displayed_prefix
-                        and thinking_displayed_prefix != previous
-                    ):
-                        visible_stream_started = True
-                        if wait_open:
-                            wait.finish()
-                            wait_open = False
 
         if tool_round:
             discard_thinking_display()
         elif (
             think
-            and thinking_running.strip()
+            and has_non_whitespace_thinking
             and not port.has_committed_thinking()
             and ui.thinking_stream_is_active()
         ):
             commit_thinking_display(
-                thinking_running,
+                ''.join(thinking_chunks),
                 think=think,
                 print_mode=print_mode,
             )
+
         if ui.answer_stream_is_active():
             defer_finalize = live_stream and use_rich and not print_mode
             if not defer_finalize:
@@ -343,8 +298,8 @@ def agent_chat(
         if final is None:
             return {'message': {'role': 'assistant', 'content': ''}}, False, False
 
-        assembled_content = content_running
-        assembled_thinking = thinking_running
+        assembled_content = ''.join(content_chunks)
+        assembled_thinking = ''.join(thinking_chunks)
 
         if isinstance(final, dict):
             out: dict[str, Any] = dict(final)
@@ -353,9 +308,9 @@ def agent_chat(
             out = msg_to_dict(final)
             inner = msg_to_dict(out.get('message') or out)
 
-        if assembled_content and len(assembled_content) >= len((inner.get('content') or '')):
+        if assembled_content and len(assembled_content) >= len(inner.get('content') or ''):
             inner['content'] = assembled_content
-        if assembled_thinking and len(assembled_thinking) >= len((inner.get('thinking') or '')):
+        if assembled_thinking and len(assembled_thinking) >= len(inner.get('thinking') or ''):
             inner['thinking'] = assembled_thinking
 
         if last_tool_calls is not None:
@@ -363,10 +318,11 @@ def agent_chat(
 
         out['message'] = inner
 
-        if isinstance(final, dict):
-            prompt_tokens = final.get('prompt_eval_count') or 0
-        else:
-            prompt_tokens = getattr(final, 'prompt_eval_count', 0) or 0
+        prompt_tokens = (
+            final.get('prompt_eval_count')
+            if isinstance(final, dict)
+            else getattr(final, 'prompt_eval_count', 0)
+        ) or 0
         if prompt_tokens:
             ctx.last_prompt_tokens = int(prompt_tokens)
             refresh = ctx.repl_ui_refresh

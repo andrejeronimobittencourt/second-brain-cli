@@ -6,32 +6,15 @@ import sys
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from brain.core.context import get_context
 from brain.core.sanitize import extract_display_thinking, sanitize_assistant_text
-from brain.core.streaming import merge_stream_content
+from brain.repl.display import ReplDisplaySink
+from brain.ui import format as ui_format
 
 if TYPE_CHECKING:
     from rich.console import Console
-
-    from brain.repl.display import ReplDisplaySink
-
-
-class TurnPhase(str, Enum):
-    """Lifecycle of one REPL turn display commit."""
-
-    IDLE = 'idle'
-    STREAMING = 'streaming'
-    COMMITTED = 'committed'
-
-
-class FinalizePolicy(str, Enum):
-    """When to apply markdown formatting on answer finalize."""
-
-    IMMEDIATE = 'immediate'
-    DEFER_MARKDOWN = 'defer_markdown'
 
 
 @dataclass
@@ -51,7 +34,6 @@ class AnswerStreamState:
     active: bool = False
     buffer: str = ''
     plain: bool = False
-    markdown_pending: bool = False
 
 
 def _sync_context_flags(port: DisplayPort) -> None:
@@ -62,11 +44,47 @@ def _sync_context_flags(port: DisplayPort) -> None:
     ctx.thinking_committed_this_turn = port.thinking_committed_this_turn
 
 
+def _render_panel_to_console(
+    console: Console | None,
+    content: str,
+    *,
+    title_rich_markup: str,
+    border_style: str,
+    plain_header: str,
+    markdown: bool = True,
+) -> None:
+    """Shared Rich/plain panel printer for non-REPL console output."""
+    if not ui_format.RICH_AVAILABLE or ui_format.Panel is None or console is None:
+        print(f'{plain_header}{content}')
+        return
+    defaults, outer, inner = ui_format._markdown_panel_layout()
+    wrapped = ui_format.prewrap_for_terminal(content, inner, defaults)
+    body: Any = (
+        ui_format._constrained_markdown(wrapped, inner)
+        if markdown and content.strip()
+        else ui_format.escape_rich_markup(wrapped)
+    )
+    console.file = sys.stdout
+    terminal = defaults.terminal
+    console.print(
+        ui_format.Panel(
+            body,
+            title=title_rich_markup,
+            border_style=border_style,
+            width=outer,
+            padding=(0, 1),
+            expand=True,
+        ),
+        crop=terminal.print_crop,
+        overflow=terminal.print_overflow,
+        soft_wrap=False,
+    )
+
+
 class DisplayPort(ABC):
     """Abstract display owner for one agent session."""
 
-    turn_phase: TurnPhase = TurnPhase.IDLE
-    finalize_policy: FinalizePolicy = FinalizePolicy.DEFER_MARKDOWN
+    turn_committed: bool = False
     last_answer_streamed_to_tty: bool = False
     last_thinking_streamed_to_tty: bool = False
     thinking_committed_this_turn: bool = False
@@ -127,7 +145,7 @@ class DisplayPort(ABC):
         return self.thinking_committed_this_turn
 
     def reveal_thinking_before_answer(self, raw_thinking: str) -> None:
-        """Progressively show buffered reasoning when answer content begins."""
+        """Show buffered reasoning when answer content begins."""
 
     def print_thinking_panel(self, content: str) -> None:
         """Render a one-shot reasoning panel when nothing was streamed live."""
@@ -141,13 +159,13 @@ class DisplayPort(ABC):
 
 
 class NullDisplayPort(DisplayPort):
-    """No-op display port used before REPL starts."""
+    """No-op display port used before REPL starts or in silent ``--print`` mode."""
 
     def reset_turn(self) -> None:
         self.last_answer_streamed_to_tty = False
         self.last_thinking_streamed_to_tty = False
         self.thinking_committed_this_turn = False
-        self.turn_phase = TurnPhase.IDLE
+        self.turn_committed = False
         _sync_context_flags(self)
 
     def sync_thinking_display(self, raw_thinking: str, *, displayed_prefix: str) -> str:
@@ -178,7 +196,7 @@ class NullDisplayPort(DisplayPort):
         return False
 
     def flush_turn(self) -> None:
-        self.turn_phase = TurnPhase.COMMITTED
+        self.turn_committed = True
 
 
 @dataclass
@@ -186,7 +204,7 @@ class ReplDisplayPort(DisplayPort):
     """
     REPL transcript owner: single source of truth for stream buffers.
 
-    Throttles live panel re-renders during deltas (max ~10 Hz).
+    Throttles live panel re-renders during deltas (max ~20 Hz).
     """
 
     sink: ReplDisplaySink
@@ -200,7 +218,7 @@ class ReplDisplayPort(DisplayPort):
         self.last_answer_streamed_to_tty = False
         self.last_thinking_streamed_to_tty = False
         self.thinking_committed_this_turn = False
-        self.turn_phase = TurnPhase.IDLE
+        self.turn_committed = False
         self.thinking = ThinkingStreamState()
         self.answer = AnswerStreamState()
         _sync_context_flags(self)
@@ -214,20 +232,15 @@ class ReplDisplayPort(DisplayPort):
     def sync_thinking_display(self, raw_thinking: str, *, displayed_prefix: str) -> str:
         self.thinking.raw = raw_thinking
         display = self._filtered_display(raw_thinking, streaming=True)
-        if not display:
+        if not display or display == displayed_prefix:
             return displayed_prefix
-        if display == displayed_prefix:
-            return displayed_prefix
-        prefix = displayed_prefix
-        if prefix and not display.startswith(prefix):
+        if displayed_prefix and not display.startswith(displayed_prefix):
             self.cancel_thinking()
-            prefix = ''
         self.thinking.display = display
         self.thinking.displayed_prefix = display
         if not self.thinking.active:
             self.thinking.active = True
             self.sink.begin_thinking_stream()
-            self.turn_phase = TurnPhase.STREAMING
         now = time.monotonic()
         if now - self._last_thinking_render >= self._min_render_interval_s:
             self._push_thinking_live(display, raw=raw_thinking)
@@ -254,17 +267,22 @@ class ReplDisplayPort(DisplayPort):
             )
         if final_content is not None:
             text = final_content.strip()
-        else:
+        elif raw_thinking or self.thinking.raw:
             text = self._filtered_display(raw_thinking or self.thinking.raw, streaming=False)
+        else:
+            # Delegate to sink when thinking was streamed directly into the sink.
+            self.sink.end_thinking_stream(final_content=None)
+            if self.sink.has_committed_thinking():
+                self.thinking_committed_this_turn = True
+            self.thinking = ThinkingStreamState()
+            _sync_context_flags(self)
+            return
         if not text:
             self.cancel_thinking()
             return
         self.sink.end_thinking_stream(final_content=text)
         self.thinking_committed_this_turn = True
-        self.thinking.active = False
-        self.thinking.raw = ''
-        self.thinking.display = ''
-        self.thinking.displayed_prefix = ''
+        self.thinking = ThinkingStreamState()
         _sync_context_flags(self)
 
     def cancel_thinking(self) -> None:
@@ -285,6 +303,7 @@ class ReplDisplayPort(DisplayPort):
         return self.thinking.active
 
     def reveal_thinking_before_answer(self, raw_thinking: str) -> None:
+        """Render buffered filtered reasoning once when answer content begins."""
         if not raw_thinking.strip() or self.thinking_committed_this_turn:
             return
         if self.sink.has_committed_thinking():
@@ -295,20 +314,9 @@ class ReplDisplayPort(DisplayPort):
         if not self.thinking.active:
             self.thinking.active = True
             self.sink.begin_thinking_stream()
-            self.turn_phase = TurnPhase.STREAMING
-        steps = max(8, min(32, len(text) // 4))
-        step = max(1, (len(text) + steps - 1) // steps)
-        end = step
-        while end <= len(text):
-            partial = text[:end]
-            self._push_thinking_live(partial, raw=raw_thinking)
-            self.thinking.display = partial
-            self.thinking.displayed_prefix = partial
-            end += step
-        if self.thinking.display != text:
-            self._push_thinking_live(text, raw=raw_thinking)
-            self.thinking.display = text
-            self.thinking.displayed_prefix = text
+        self._push_thinking_live(text, raw=raw_thinking)
+        self.thinking.display = text
+        self.thinking.displayed_prefix = text
 
     def print_thinking_panel(self, content: str) -> None:
         if not content.strip():
@@ -332,12 +340,11 @@ class ReplDisplayPort(DisplayPort):
             self.cancel_answer()
         self.answer = AnswerStreamState(active=True, plain=plain)
         self.sink.begin_answer_stream()
-        self.turn_phase = TurnPhase.STREAMING
 
     def write_answer_delta(self, text: str) -> None:
         if not self.answer.active or not text:
             return
-        self.answer.buffer = merge_stream_content(self.answer.buffer, text)
+        self.answer.buffer += text
         if not self.answer.buffer.strip():
             return
         now = time.monotonic()
@@ -348,11 +355,7 @@ class ReplDisplayPort(DisplayPort):
             _sync_context_flags(self)
 
     def end_answer(self, *, final_content: str | None = None) -> None:
-        if self.answer.active and self.answer.buffer.strip():
-            self.sink.update_answer_stream(self.answer.buffer, markdown=False)
-        text = (
-            final_content if final_content is not None else self.answer.buffer
-        ).strip()
+        text = (final_content if final_content is not None else self.answer.buffer).strip()
         if not text and not self.sink.has_live_answer():
             self.cancel_answer()
             return
@@ -372,10 +375,10 @@ class ReplDisplayPort(DisplayPort):
         return self.answer.active
 
     def flush_turn(self) -> None:
-        if self.turn_phase == TurnPhase.COMMITTED:
+        if self.turn_committed:
             return
         self.sink.commit_turn()
-        self.turn_phase = TurnPhase.COMMITTED
+        self.turn_committed = True
 
 
 class RichConsoleDisplayPort(DisplayPort):
@@ -383,8 +386,7 @@ class RichConsoleDisplayPort(DisplayPort):
 
     def __init__(self, console: Console) -> None:
         self._console = console
-        self.turn_phase = TurnPhase.IDLE
-        self.finalize_policy = FinalizePolicy.IMMEDIATE
+        self.turn_committed = False
         self.last_answer_streamed_to_tty = False
         self.last_thinking_streamed_to_tty = False
         self.thinking_committed_this_turn = False
@@ -396,7 +398,7 @@ class RichConsoleDisplayPort(DisplayPort):
         self.last_answer_streamed_to_tty = False
         self.last_thinking_streamed_to_tty = False
         self.thinking_committed_this_turn = False
-        self.turn_phase = TurnPhase.IDLE
+        self.turn_committed = False
         self.thinking = ThinkingStreamState()
         self.answer = AnswerStreamState()
         _sync_context_flags(self)
@@ -410,22 +412,28 @@ class RichConsoleDisplayPort(DisplayPort):
     def sync_thinking_display(self, raw_thinking: str, *, displayed_prefix: str) -> str:
         self.thinking.raw = raw_thinking
         display = self._filtered_display(raw_thinking, streaming=True)
-        if not display:
+        if not display or display == displayed_prefix:
             return displayed_prefix
-        if display == displayed_prefix:
-            return displayed_prefix
-        prefix = displayed_prefix
-        if prefix and not display.startswith(prefix):
+        if displayed_prefix and not display.startswith(displayed_prefix):
             self.cancel_thinking()
-            prefix = ''
         if not self.thinking.active:
             self.thinking.active = True
-            self.turn_phase = TurnPhase.STREAMING
         self.thinking.display = display
         self.thinking.displayed_prefix = display
         self.last_thinking_streamed_to_tty = True
         _sync_context_flags(self)
         return display
+
+    def _show_thinking(self, content: str) -> None:
+        title = ui_format.escape_rich_markup(get_context().defaults.ui.panel_reasoning_title)
+        _render_panel_to_console(
+            self._console,
+            content,
+            title_rich_markup=f'[agent.info]{title}[/]',
+            border_style='dim',
+            plain_header=f'\n[{get_context().defaults.ui.panel_reasoning_title}]\n',
+            markdown=False,
+        )
 
     def commit_thinking(self, raw_thinking: str, *, final_content: str | None = None) -> None:
         if self.thinking_committed_this_turn and final_content is None:
@@ -433,14 +441,15 @@ class RichConsoleDisplayPort(DisplayPort):
             return
         if final_content is not None:
             text = final_content.strip()
-        else:
+        elif raw_thinking or self.thinking.raw:
             text = self._filtered_display(raw_thinking or self.thinking.raw, streaming=False)
+        else:
+            self.cancel_thinking()
+            return
         if not text:
             self.cancel_thinking()
             return
-        from brain.ui.render import _render_thinking_panel
-
-        _render_thinking_panel(text)
+        self._show_thinking(text)
         self.thinking_committed_this_turn = True
         self.thinking = ThinkingStreamState()
         _sync_context_flags(self)
@@ -452,40 +461,41 @@ class RichConsoleDisplayPort(DisplayPort):
         return self.thinking.active
 
     def print_thinking_panel(self, content: str) -> None:
-        from brain.ui.render import _render_thinking_panel
-
         if not content.strip():
             return
-        _render_thinking_panel(content)
+        self._show_thinking(content)
         self.thinking_committed_this_turn = True
         self.last_thinking_streamed_to_tty = True
         _sync_context_flags(self)
 
     def print_agent_panel(self, content: str) -> None:
-        from brain.ui.render import _render_agent_panel
-
         if self.answer.active:
             self.end_answer(final_content=content if content else None)
             return
-        _render_agent_panel(content)
+        title = get_context().defaults.ui.panel_answer_title
+        _render_panel_to_console(
+            self._console,
+            content,
+            title_rich_markup=f'[agent.name]{ui_format.escape_rich_markup(title)}[/]',
+            border_style='cyan',
+            plain_header=f'\n{title}:\n',
+            markdown=True,
+        )
 
     def begin_answer(self, *, plain: bool = False) -> None:
-        from brain.ui.render import RICH_AVAILABLE, Live, _answer_panel
-
         if get_context().repl_display is not None:
             return
         if self.answer.active:
             self.cancel_answer()
         self.answer = AnswerStreamState(active=True, plain=plain)
-        self.turn_phase = TurnPhase.STREAMING
         title = get_context().defaults.ui.panel_answer_title
-        if plain or not RICH_AVAILABLE or Live is None:
+        if plain or not ui_format.RICH_AVAILABLE or ui_format.Live is None:
             sys.stdout.write(f'\n{title}:\n')
             sys.stdout.flush()
             return
         self._console.file = sys.stdout
-        self._answer_live = Live(
-            _answer_panel('', markdown=False),
+        self._answer_live = ui_format.Live(
+            ui_format._answer_panel('', markdown=False),
             console=self._console,
             refresh_per_second=12,
             transient=False,
@@ -493,17 +503,15 @@ class RichConsoleDisplayPort(DisplayPort):
         self._answer_live.start()
 
     def write_answer_delta(self, text: str) -> None:
-        from brain.ui.render import _answer_panel
-
         if get_context().repl_display is not None:
             return
         if not self.answer.active or not text:
             return
-        self.answer.buffer = merge_stream_content(self.answer.buffer, text)
+        self.answer.buffer += text
         if not self.answer.buffer.strip():
             return
         if self._answer_live is not None:
-            self._answer_live.update(_answer_panel(self.answer.buffer, markdown=False))
+            self._answer_live.update(ui_format._answer_panel(self.answer.buffer, markdown=False))
         else:
             sys.stdout.write(text)
             sys.stdout.flush()
@@ -511,11 +519,9 @@ class RichConsoleDisplayPort(DisplayPort):
         _sync_context_flags(self)
 
     def end_answer(self, *, final_content: str | None = None) -> None:
-        from brain.ui.render import _answer_panel
-
         content = final_content if final_content is not None else self.answer.buffer
         if self._answer_live is not None:
-            self._answer_live.update(_answer_panel(content, markdown=False))
+            self._answer_live.update(ui_format._answer_panel(content, markdown=True))
             self._answer_live.stop()
             self._answer_live = None
         elif self.answer.active:
@@ -535,15 +541,14 @@ class RichConsoleDisplayPort(DisplayPort):
         return self.answer.active
 
     def flush_turn(self) -> None:
-        self.turn_phase = TurnPhase.COMMITTED
+        self.turn_committed = True
 
 
 class PlainTtyDisplayPort(DisplayPort):
-    """Stdout streaming for ``--print`` mode (no REPL sink)."""
+    """Plain stdout streaming when Rich and the REPL sink are unavailable."""
 
     def __init__(self) -> None:
-        self.turn_phase = TurnPhase.IDLE
-        self.finalize_policy = FinalizePolicy.IMMEDIATE
+        self.turn_committed = False
         self.last_answer_streamed_to_tty = False
         self.last_thinking_streamed_to_tty = False
         self.thinking_committed_this_turn = False
@@ -554,7 +559,7 @@ class PlainTtyDisplayPort(DisplayPort):
         self.last_answer_streamed_to_tty = False
         self.last_thinking_streamed_to_tty = False
         self.thinking_committed_this_turn = False
-        self.turn_phase = TurnPhase.IDLE
+        self.turn_committed = False
         self.thinking = ThinkingStreamState()
         self.answer = AnswerStreamState()
         _sync_context_flags(self)
@@ -578,12 +583,11 @@ class PlainTtyDisplayPort(DisplayPort):
         title = get_context().defaults.ui.panel_answer_title
         sys.stdout.write(f'\n{title}:\n')
         sys.stdout.flush()
-        self.turn_phase = TurnPhase.STREAMING
 
     def write_answer_delta(self, text: str) -> None:
         if not self.answer.active or not text:
             return
-        self.answer.buffer = merge_stream_content(self.answer.buffer, text)
+        self.answer.buffer += text
         sys.stdout.write(text)
         sys.stdout.flush()
         self.last_answer_streamed_to_tty = True
@@ -604,7 +608,7 @@ class PlainTtyDisplayPort(DisplayPort):
         return self.answer.active
 
     def flush_turn(self) -> None:
-        self.turn_phase = TurnPhase.COMMITTED
+        self.turn_committed = True
 
 
 def _repl_port_for_active_sink(sink: ReplDisplaySink) -> ReplDisplayPort:

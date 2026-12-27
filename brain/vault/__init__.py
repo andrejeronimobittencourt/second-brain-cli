@@ -1,4 +1,4 @@
-"""Vault paths, tools, and search indexing."""
+"""Vault paths, frontmatter, tools, and SQLite search indexing."""
 
 from brain.vault.tools import TOOL_LIST, TOOL_MAP, ToolResult
 

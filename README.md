@@ -31,10 +31,11 @@ Point it at any directory of `.md` files — **Obsidian**, Logseq, Zettlr, or a 
 ## Features
 
 - **🔒 Fully local** — powered by Ollama; no API keys, no cloud sync.
-- **🛠️ Vault tools** — list folders, read/create/edit/move/rename/delete notes, search, tags, backlinks, frontmatter, and image OCR/describe.
+- **🛠️ Vault tools** — list folders, read/create/edit/patch/move/rename/delete notes, full-text search, frontmatter and inline `#tags`, backlinks, current time, and image OCR/describe.
+- **⚡ Fast local search** — SQLite search index (with FTS5 when available) cached in `~/.cache/second-brain/` so your vault stays clean.
 - **💾 Session persistence** — `--resume` continues where you left off; history is stored in your vault.
 - **🧠 Long sessions** — older chat turns are summarised when context fills up.
-- **💻 Terminal UI** — scrollable transcript, streaming answers, multiline input, and a status bar.
+- **💻 Terminal UI** — scrollable transcript, streaming answers with Markdown finalization, multiline input, and a status bar.
 
 ## Requirements
 
@@ -126,7 +127,7 @@ Precedence for the vision model is: **`--vision-model`** / **`/vision-model`** �
 
 ## Slash commands (REPL)
 
-**Input:** Enter to send; Esc Enter or Ctrl+J for a new line; Ctrl+C or Ctrl+D to exit. Scroll the transcript with Page Up/Down, Shift+Up/Down, Ctrl+Up/Down, Home, or End.
+**Input:** Enter to send; Esc Enter or Ctrl+J for a new line; Ctrl+C or Ctrl+D (on an empty prompt) to exit. Scroll the transcript with Page Up/Down, Shift+Up/Down, Ctrl+Up/Down, Home, or End.
 
 **Panels:** answers stream in the **Second Brain** panel; with `--think`, **Reasoning** streams first. `/stats`, `/help`, and other slash commands use dim panels.
 
@@ -153,3 +154,4 @@ Prints the final answer to stdout and exits — useful for shell scripts or Obsi
 ## Good to know
 
 - The assistant only reads and writes files **inside** your configured vault.
+- Search index cache files are stored under `$XDG_CACHE_HOME/second-brain/` (default `~/.cache/second-brain/`) so they do not clutter your vault.

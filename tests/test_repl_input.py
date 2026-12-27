@@ -58,36 +58,7 @@ class TestReplInputFallback:
         monkeypatch.setattr('sys.stdin', type('Stdin', (), {'isatty': lambda self: False})())
         repl = ReplInput(vault)
         assert not repl.uses_line_editor
-
-    def test_uses_input_when_not_tty(self, ctx, vault: Path, monkeypatch):
-        monkeypatch.setattr('brain.repl.input.PROMPT_TOOLKIT_AVAILABLE', True)
-        monkeypatch.setattr('sys.stdin', type('Stdin', (), {'isatty': lambda self: False})())
-        monkeypatch.setattr('builtins.input', lambda _prompt: '  hello  ')
-        repl = ReplInput(vault)
-        status = ReplStatus(
-            vault_path=vault,
-            chat_model='m',
-            vision_model='v',
-            session_path=vault / '.agent_history.json',
-        )
-        assert repl.prompt(status=status) == 'hello'
-
-    def test_eof_returns_none(self, ctx, vault: Path, monkeypatch):
-        monkeypatch.setattr('brain.repl.input.PROMPT_TOOLKIT_AVAILABLE', False)
-        monkeypatch.setattr('sys.stdin', type('Stdin', (), {'isatty': lambda self: False})())
-
-        def _eof(_prompt: str) -> str:
-            raise EOFError
-
-        monkeypatch.setattr('builtins.input', _eof)
-        repl = ReplInput(vault)
-        status = ReplStatus(
-            vault_path=vault,
-            chat_model='m',
-            vision_model='v',
-            session_path=vault / '.agent_history.json',
-        )
-        assert repl.prompt(status=status) is None
+        assert repl.fallback_reason == 'stdin is not interactive'
 
 
 class TestReplFarewell:
@@ -227,7 +198,7 @@ class TestReplKeyBindings:
 
 
 class TestKeyboardInterrupt:
-    def test_propagates_from_basic_input(self, ctx, vault: Path, monkeypatch):
+    def test_fallback_calls_on_exit_on_interrupt(self, ctx, vault: Path, monkeypatch):
         monkeypatch.setattr('brain.repl.input.PROMPT_TOOLKIT_AVAILABLE', False)
         monkeypatch.setattr('sys.stdin', type('Stdin', (), {'isatty': lambda self: False})())
 
@@ -242,5 +213,10 @@ class TestKeyboardInterrupt:
             vision_model='v',
             session_path=vault / '.agent_history.json',
         )
-        with pytest.raises(KeyboardInterrupt):
-            repl.prompt(status=status)
+        exited = {'called': False}
+        repl.run(
+            status_fn=lambda: status,
+            process_line=lambda _: None,
+            on_exit=lambda: exited.__setitem__('called', True),
+        )
+        assert exited['called']

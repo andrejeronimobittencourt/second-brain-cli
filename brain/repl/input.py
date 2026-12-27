@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from brain.core.context import get_context
 from brain.repl.display import ReplDisplaySink, scroll_hint_line
@@ -20,16 +20,15 @@ from brain.repl.display_port import (
     RichConsoleDisplayPort,
     set_display_port,
 )
+from brain.ui import render as ui
 
 logger = logging.getLogger(__name__)
 
-PromptSession = None  # type: ignore[misc, assignment]
 FileHistory = None  # type: ignore[misc, assignment]
 KeyBindings = None  # type: ignore[misc, assignment]
 KeyPressEvent = None  # type: ignore[misc, assignment]
 merge_key_bindings = None  # type: ignore[misc, assignment]
 load_key_bindings = None  # type: ignore[misc, assignment]
-patch_stdout = None  # type: ignore[misc, assignment]
 patch_stderr = None  # type: ignore[misc, assignment]
 Application = None  # type: ignore[misc, assignment]
 Buffer = None  # type: ignore[misc, assignment]
@@ -41,15 +40,16 @@ ConditionalContainer = None  # type: ignore[misc, assignment]
 HSplit = None  # type: ignore[misc, assignment]
 Style = None  # type: ignore[misc, assignment]
 FormattedText = None  # type: ignore[misc, assignment]
-get_app = None  # type: ignore[misc, assignment]
 Dimension = None  # type: ignore[misc, assignment]
 Condition = None  # type: ignore[misc, assignment]
+MouseEvent = None  # type: ignore[misc, assignment]
+MouseEventType = None  # type: ignore[misc, assignment]
 
 # Set while the prompt_toolkit Application is running (worker-safe repaint).
 _APP_HOLDER: dict[str, Any] = {'app': None}
 
 try:
-    from prompt_toolkit.application import Application, get_app
+    from prompt_toolkit.application import Application
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.filters import Condition
     from prompt_toolkit.formatted_text import FormattedText
@@ -57,10 +57,10 @@ try:
     from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent, merge_key_bindings
     from prompt_toolkit.key_binding.defaults import load_key_bindings
     from prompt_toolkit.layout import Layout
-    from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
     from prompt_toolkit.layout.containers import ConditionalContainer, HSplit, Window
+    from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
     from prompt_toolkit.layout.dimension import Dimension
-    from prompt_toolkit.patch_stdout import patch_stdout
+    from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
     from prompt_toolkit.styles import Style
 
     try:
@@ -71,7 +71,6 @@ try:
     PROMPT_TOOLKIT_AVAILABLE = True
 except ImportError:
     PROMPT_TOOLKIT_AVAILABLE = False
-    FormattedText = None  # type: ignore[misc, assignment]
 
 
 class ReplExit(Exception):
@@ -129,8 +128,8 @@ def _schedule_ui_callback(callback: Callable[[], None]) -> None:
     if app is None:
         return
     try:
-        # Do not use loop.is_running() from a worker thread — it is False there
-        # even while the Application is active, which caused silent no-ops.
+        # Do not check loop.is_running() from a worker thread — it is False there
+        # even while the Application is active.
         if getattr(app, '_is_running', False) and app.loop is not None:
             app.loop.call_soon_threadsafe(callback)
             return
@@ -177,11 +176,6 @@ def _invalidate_ui() -> None:
         logger.debug('REPL invalidate failed', exc_info=True)
 
 
-def _request_transcript_refresh() -> None:
-    """Alias kept for callers that expect a transcript-oriented refresh hook."""
-    _invalidate_ui()
-
-
 def set_repl_awaiting_final_answer(waiting: bool) -> None:
     """
     Mark the REPL as waiting for a full agent turn (not per-spinner/stream).
@@ -194,7 +188,7 @@ def set_repl_awaiting_final_answer(waiting: bool) -> None:
     if refresh is not None:
         refresh()
     else:
-        _request_transcript_refresh()
+        _invalidate_ui()
 
 
 def repl_input_is_locked() -> bool:
@@ -222,7 +216,7 @@ def _repl_key_bindings(
     on_transcript_top: Callable[[], None] | None = None,
     on_transcript_bottom: Callable[[], None] | None = None,
 ) -> KeyBindings | None:
-    """Emacs defaults plus Ctrl+C exit and optional multiline submit/newline keys."""
+    """Emacs defaults plus Ctrl+C/Ctrl+D exit and optional multiline keys."""
     if KeyBindings is None or merge_key_bindings is None or load_key_bindings is None:
         return None
     custom = KeyBindings()
@@ -233,6 +227,14 @@ def _repl_key_bindings(
     def _ctrl_c(event: KeyPressEvent) -> None:
         on_ctrl_c()
         _safe_app_exit(event.app)
+
+    @custom.add('c-d')
+    def _ctrl_d(event: KeyPressEvent) -> None:
+        if not event.current_buffer.text:
+            on_ctrl_c()
+            _safe_app_exit(event.app)
+            return
+        event.current_buffer.delete(count=1)
 
     if on_transcript_page_up is not None:
         @custom.add('pageup')
@@ -272,19 +274,15 @@ def _repl_key_bindings(
         def _transcript_bottom(event: KeyPressEvent) -> None:
             on_transcript_bottom()
 
-    if multiline:
-        @custom.add('enter', filter=not_busy)
-        def _submit(event: KeyPressEvent) -> None:
-            event.current_buffer.validate_and_handle()
+    @custom.add('enter', filter=not_busy)
+    def _submit(event: KeyPressEvent) -> None:
+        event.current_buffer.validate_and_handle()
 
+    if multiline:
         @custom.add('escape', 'enter', filter=not_busy)
         @custom.add('c-j', filter=not_busy)
         def _newline(event: KeyPressEvent) -> None:
             event.current_buffer.insert_text('\n')
-    else:
-        @custom.add('enter', filter=not_busy)
-        def _submit_single(event: KeyPressEvent) -> None:
-            event.current_buffer.validate_and_handle()
 
     return merge_key_bindings([load_key_bindings(), custom])
 
@@ -365,17 +363,16 @@ def _needed_input_lines(
         return 1
     doc_lines = max(1, buffer.document.line_count)
     wrap_lines = _buffer_display_line_count(buffer, label=label, columns=columns)
-    needed = max(doc_lines, wrap_lines)
-    return max(1, min(max_lines, needed))
+    return max(1, min(max_lines, max(doc_lines, wrap_lines)))
 
 
 def classify_repl_submit(text: str) -> tuple[bool, str]:
     """
     Classify one submitted buffer for the accept handler.
 
-    Returns ``(is_empty, normalized_text)``. When not empty, the handler must
-    leave ``normalized_text`` in the buffer and return ``False`` so
-    prompt_toolkit can ``append_to_history()`` before ``reset()``.
+    Returns ``(is_empty, normalized_text)``. When not empty, the handler leaves
+    ``normalized_text`` in the buffer and returns ``False`` so prompt_toolkit
+    appends it to history before resetting.
     """
     stripped = text.rstrip()
     if not stripped.strip():
@@ -416,7 +413,8 @@ class ReplInput:
     Line editor for the interactive REPL.
 
     Uses a full-screen prompt_toolkit ``Application`` with a scrollable transcript,
-    pinned input line, activity strip, and styled status toolbar at the bottom.
+    pinned input line, and styled status toolbar at the bottom. Repaints are
+    event-driven (no idle polling).
     """
 
     def __init__(self, vault_path: Path) -> None:
@@ -451,7 +449,6 @@ class ReplInput:
         text = format_toolbar(self._status)
         if FormattedText is None:
             return text
-        style = get_context().defaults.repl.toolbar_style
         return FormattedText([('class:bottom-toolbar', text)])
 
     def run(
@@ -464,15 +461,14 @@ class ReplInput:
         farewell_message: str | None = None,
     ) -> None:
         """
-        Run the interactive loop until EOF, Ctrl+C, or :class:`ReplExit`.
-
-        Session output accumulates in the scrollable transcript pane; the input
-        line and status toolbar stay pinned at the bottom of the terminal.
+        Run the interactive loop until EOF, Ctrl+C, Ctrl+D, or :class:`ReplExit`.
         """
         exit_requested = False
 
         def _wrapped_on_exit() -> None:
             nonlocal exit_requested
+            if exit_requested:
+                return
             exit_requested = True
             on_exit()
 
@@ -487,9 +483,7 @@ class ReplInput:
             )
 
         if exit_requested and farewell_message:
-            from brain.ui.render import print_terminal_info
-
-            print_terminal_info(farewell_message)
+            ui.print_terminal_info(farewell_message)
 
     def _run_application(
         self,
@@ -504,10 +498,41 @@ class ReplInput:
         label = repl_cfg.prompt_label
         history_path = input_history_path(self._vault_path)
         ctx = get_context()
-        display = ReplDisplaySink(invalidate=_invalidate_ui)
+
+        spinner_stop = threading.Event()
+        spinner_lock = threading.Lock()
+        spinner_thread_ref: dict[str, threading.Thread | None] = {'thread': None}
+
+        def _ensure_spinner_ticker() -> None:
+            with spinner_lock:
+                existing = spinner_thread_ref['thread']
+                if existing is not None and existing.is_alive():
+                    return
+                if not display.has_spinner():
+                    return
+
+                def _tick_loop() -> None:
+                    while not spinner_stop.is_set() and display.has_spinner():
+                        spinner_stop.wait(0.1)
+                        if spinner_stop.is_set() or not display.has_spinner():
+                            break
+                        display.tick_spinner()
+                        _invalidate_ui()
+
+                ticker = threading.Thread(target=_tick_loop, daemon=True)
+                spinner_thread_ref['thread'] = ticker
+                ticker.start()
+
+        def _invalidate_and_tick() -> None:
+            if display.has_spinner():
+                _ensure_spinner_ticker()
+            _invalidate_ui()
+
+        display = ReplDisplaySink(invalidate=_invalidate_and_tick)
+        repl_port = ReplDisplayPort(sink=display)
         ctx.repl_display = display
-        set_display_port(ReplDisplayPort(sink=display))
-        ctx.repl_ui_refresh = _invalidate_ui
+        set_display_port(repl_port)
+        ctx.repl_ui_refresh = _invalidate_and_tick
 
         def _set_input_locked(locked: bool) -> None:
             """Block editing until the full agent turn completes (final answer)."""
@@ -536,26 +561,24 @@ class ReplInput:
 
             def _worker() -> None:
                 try:
-                    ctx.repl_line_editor = True
                     with patched_repl_output(), _repl_stdout(display):
-                        set_display_port(ReplDisplayPort(sink=display))
                         try:
                             process_line(normalized)
                         finally:
-                            get_context().display.flush_turn()
+                            repl_port.flush_turn()
                 except ReplExit:
                     on_exit()
                     _request_app_exit()
                 except KeyboardInterrupt:
                     on_exit()
                     _request_app_exit()
-                except Exception:
+                except Exception as exc:
                     logger.exception('REPL turn failed')
+                    ui.print_error(f'Error: {exc}')
                 finally:
                     _schedule_ui_callback(lambda: _set_input_locked(False))
 
             threading.Thread(target=_worker, daemon=True).start()
-            # False → prompt_toolkit append_to_history() then reset().
             return False
 
         history = FileHistory(str(history_path)) if FileHistory is not None else None
@@ -606,8 +629,7 @@ class ReplInput:
                 0,
                 min(_max_transcript_scroll(), offset),
             )
-            if get_app is not None:
-                _invalidate_ui()
+            _invalidate_ui()
 
         def _scroll_transcript_page(delta: int) -> None:
             page = max(1, layout_state['transcript_viewport'] - 2)
@@ -627,8 +649,9 @@ class ReplInput:
             if app is None:
                 return
             try:
-                term_rows = app.output.get_size().rows
-                columns = app.output.get_size().columns
+                size = app.output.get_size()
+                term_rows = size.rows
+                columns = size.columns
             except Exception:
                 term_rows = 24
                 columns = 80
@@ -646,7 +669,7 @@ class ReplInput:
             hint_rows = _input_hint_row_count()
             viewport = max(1, term_rows - input_h - hint_rows - toolbar_h)
 
-            _text, total_lines = display.visible_transcript_ansi(0, viewport)
+            total_lines = display.transcript_line_count()
             layout_state['transcript_viewport'] = viewport
             layout_state['transcript_lines'] = total_lines
             max_scroll = _max_transcript_scroll()
@@ -660,14 +683,11 @@ class ReplInput:
                 if layout_state['transcript_scroll'] >= max_scroll:
                     layout_state['transcript_follow'] = True
 
-            changed = False
             if layout_state['input_height'] != input_h:
                 layout_state['input_height'] = input_h
                 input_window = layout_state.get('input_window')
                 if input_window is not None:
                     input_window.height = input_h
-                changed = True
-            if changed:
                 app.invalidate()
 
         kb = _repl_key_bindings(
@@ -720,69 +740,76 @@ class ReplInput:
 
         def _input_hint_above_text() -> FormattedText | str:
             count = layout_state['input_above']
-            if count <= 0:
-                return ''
-            return scroll_hint_line(direction='up', count=count)
+            return scroll_hint_line(direction='up', count=count) if count > 0 else ''
 
         def _input_hint_below_text() -> FormattedText | str:
             count = layout_state['input_below']
-            if count <= 0:
-                return ''
-            return scroll_hint_line(direction='down', count=count)
+            return scroll_hint_line(direction='down', count=count) if count > 0 else ''
 
         input_hint_above_filter = Condition(lambda: layout_state['input_above'] > 0)
         input_hint_below_filter = Condition(lambda: layout_state['input_below'] > 0)
 
-        def _make_root() -> HSplit:
-            transcript_window = Window(
-                FormattedTextControl(_transcript_text),
-                wrap_lines=False,
-                height=Dimension(weight=1),
-            )
-            layout_state['transcript_window'] = transcript_window
-            input_window = Window(
-                BufferControl(buffer=buffer, focusable=True),
-                get_line_prefix=_prompt_prefix,
-                wrap_lines=repl_cfg.multiline_input,
-                height=layout_state['input_height'],
-            )
-            layout_state['input_window'] = input_window
-            input_stack = HSplit([
-                ConditionalContainer(
-                    Window(
-                        FormattedTextControl(_input_hint_above_text),
-                        height=1,
-                        style='class:input-scroll-hint',
-                    ),
-                    filter=input_hint_above_filter,
+        if FormattedTextControl is not None and MouseEventType is not None:
+            class _ScrollableTranscriptControl(FormattedTextControl):
+                def mouse_handler(self, mouse_event: Any) -> Any:
+                    if mouse_event.event_type == MouseEventType.SCROLL_UP:
+                        _scroll_transcript_line(-3)
+                        return None
+                    if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+                        _scroll_transcript_line(3)
+                        return None
+                    return super().mouse_handler(mouse_event)
+
+            transcript_control: Any = _ScrollableTranscriptControl(_transcript_text)
+        else:
+            transcript_control = FormattedTextControl(_transcript_text)
+
+        transcript_window = Window(
+            transcript_control,
+            wrap_lines=False,
+            height=Dimension(weight=1),
+        )
+        input_window = Window(
+            BufferControl(buffer=buffer, focusable=True),
+            get_line_prefix=_prompt_prefix,
+            wrap_lines=repl_cfg.multiline_input,
+            height=layout_state['input_height'],
+        )
+        layout_state['input_window'] = input_window
+        input_stack = HSplit([
+            ConditionalContainer(
+                Window(
+                    FormattedTextControl(_input_hint_above_text),
+                    height=1,
+                    style='class:input-scroll-hint',
                 ),
-                input_window,
-                ConditionalContainer(
-                    Window(
-                        FormattedTextControl(_input_hint_below_text),
-                        height=1,
-                        style='class:input-scroll-hint',
-                    ),
-                    filter=input_hint_below_filter,
+                filter=input_hint_above_filter,
+            ),
+            input_window,
+            ConditionalContainer(
+                Window(
+                    FormattedTextControl(_input_hint_below_text),
+                    height=1,
+                    style='class:input-scroll-hint',
                 ),
-            ])
-            toolbar_window = Window(
-                FormattedTextControl(_bottom_toolbar),
-                height=1,
-                style='class:bottom-toolbar',
-            )
-            return HSplit([
-                transcript_window,
-                input_stack,
-                toolbar_window,
-            ])
+                filter=input_hint_below_filter,
+            ),
+        ])
+        toolbar_window = Window(
+            FormattedTextControl(_bottom_toolbar),
+            height=1,
+            style='class:bottom-toolbar',
+        )
+        root = HSplit([
+            transcript_window,
+            input_stack,
+            toolbar_window,
+        ])
 
         def _resize_input_buffer(_: object) -> None:
             _sync_layout_heights()
 
         buffer.on_text_changed.add_handler(_resize_input_buffer)
-
-        root = _make_root()
 
         style = Style.from_dict({
             'bottom-toolbar': repl_cfg.toolbar_style,
@@ -792,14 +819,12 @@ class ReplInput:
         }) if Style is not None else None
 
         def _before_render(*_args: object) -> None:
-            if display.has_spinner():
-                display.tick_spinner()
             hints_changed = _update_input_scroll_hints()
             _sync_layout_heights()
             if hints_changed:
-                app = _active_app()
-                if app is not None:
-                    app.invalidate()
+                app_ref = _active_app()
+                if app_ref is not None:
+                    app_ref.invalidate()
 
         def _pre_run() -> None:
             if seed_display is not None:
@@ -810,8 +835,9 @@ class ReplInput:
             layout=Layout(root, focused_element=buffer),
             key_bindings=kb,
             full_screen=True,
+            mouse_support=True,
             style=style,
-            refresh_interval=0.05,
+            refresh_interval=None,
             before_render=_before_render,
         )
 
@@ -823,6 +849,7 @@ class ReplInput:
         except ReplExit:
             pass
         finally:
+            spinner_stop.set()
             _APP_HOLDER['app'] = None
             ctx.repl_display = None
             ctx.display = NullDisplayPort()
@@ -842,15 +869,12 @@ class ReplInput:
             set_display_port(RichConsoleDisplayPort(ctx.console))
         else:
             set_display_port(PlainTtyDisplayPort())
-        label = get_context().defaults.repl.prompt_label
+        label = ctx.defaults.repl.prompt_label
         while True:
             self._status = status_fn()
             try:
                 text = input(f'{label}: ')
-            except EOFError:
-                on_exit()
-                break
-            except KeyboardInterrupt:
+            except (EOFError, KeyboardInterrupt):
                 on_exit()
                 break
             stripped = text.strip()
@@ -861,18 +885,6 @@ class ReplInput:
             except ReplExit:
                 on_exit()
                 break
-
-    def prompt(self, *, status: ReplStatus) -> str | None:
-        """Legacy single-shot prompt (fallback path only)."""
-        self._status = status
-        label = get_context().defaults.repl.prompt_label
-        try:
-            text = input(f'{label}: ')
-        except EOFError:
-            return None
-        except KeyboardInterrupt:
-            raise
-        return text.strip()
 
 
 def create_repl_input(vault_path: Path) -> ReplInput:

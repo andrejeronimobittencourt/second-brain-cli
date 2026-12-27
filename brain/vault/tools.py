@@ -5,19 +5,25 @@
 # ``dict[str, Any]`` on ``update_frontmatter`` (PydanticUserError: class not fully defined).
 
 import base64
-import json
 import logging
 import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, Optional
 
+from brain.core.atomic_io import atomic_write_text
 from brain.core.context import get_context
 from brain.core.messages import msg_to_dict
 from brain.core.retry import call_with_timeout
 from brain.vault.catalog import get_vault_catalog
+from brain.vault.frontmatter import (
+    YAML_AVAILABLE,
+    parse_frontmatter,
+    serialize_frontmatter,
+)
 from brain.vault.notes import iter_vault_notes
 from brain.vault.paths import (
     assert_in_vault,
@@ -38,12 +44,6 @@ class ToolResult:
 
     def __str__(self) -> str:
         return self.message
-
-try:
-    import yaml
-    YAML_AVAILABLE = True
-except ImportError:
-    YAML_AVAILABLE = False
 
 
 # ---------------------------------------------------------------------------
@@ -66,49 +66,68 @@ def _read_vault_text(path: Path) -> str:
     """Read a vault file, replacing un-decodable bytes with \\ufffd.
 
     ``errors='replace'`` stops invalid bytes from becoming lone surrogates
-    that crash JSON serialisation later (see ``_sanitize_messages``).
+    that crash JSON serialisation later.
     """
     return path.read_text(encoding=_encoding(), errors='replace')
 
 
 def _image_suffixes() -> frozenset[str]:
-    return frozenset(x.lower() for x in get_context().defaults.files.image_extensions)
+    return frozenset(ext.lower() for ext in get_context().defaults.files.image_extensions)
 
 
 def _ensure_md(title: str) -> str:
-    return title if title.endswith('.md') else title + '.md'
+    cleaned = title.strip()
+    return cleaned if cleaned.lower().endswith('.md') else f'{cleaned}.md'
 
 
 # ---------------------------------------------------------------------------
 # Note path resolution
 # ---------------------------------------------------------------------------
 
-def _find_note_path(title: str) -> Optional[Path]:
-    """Locate a note by bare filename (case-insensitive) using the vault catalog."""
-    return _catalog().find_by_title(title)
-
-
-def _resolve_note_path(note_ref: str) -> Optional[Path]:
+def _resolve_note_or_error(note_ref: str) -> tuple[Optional[Path], Optional[ToolResult]]:
     """
-    Resolve a note reference to an absolute ``Path``.
+    Resolve a note reference to ``(path, None)`` or ``(None, error_result)``.
 
-    Accepts either:
-    - a vault-relative path (contains ``/`` or ends with ``.md``)
-    - a bare note title (resolved via the in-memory vault index)
+    Accepts either a vault-relative path (contains ``/`` or ends with ``.md``)
+    or a bare note title. Ambiguous bare titles matching multiple folders return
+    an explicit disambiguation error instead of picking arbitrarily.
     """
     raw = note_ref.strip().replace('\\', '/').lstrip('/')
     if not raw:
-        return None
+        return None, ToolResult(False, f"Note '{note_ref}' not found.")
+
     path_shaped = ('/' in raw) or raw.lower().endswith('.md')
     if path_shaped:
         rel = raw if raw.lower().endswith('.md') else f'{raw}.md'
         if reject_parent_segments(rel):
-            return None
+            return None, ToolResult(False, 'Access denied: path escapes the vault boundary.')
         candidate = resolve_in_vault(rel)
         if candidate is None:
-            return None
-        return candidate if candidate.is_file() else None
-    return _find_note_path(raw)
+            return None, ToolResult(False, 'Access denied: path escapes the vault boundary.')
+        if not candidate.is_file():
+            return None, ToolResult(
+                False,
+                f"Note '{note_ref}' not found. Use list_directory, then pass "
+                'either the file name or the full vault-relative path (e.g. Subject/Topic/Name).',
+            )
+        return candidate, None
+
+    matches = _catalog().find_all_by_title(raw)
+    if not matches:
+        return None, ToolResult(
+            False,
+            f"Note '{note_ref}' not found. Use list_directory, then pass "
+            'either the file name or the full vault-relative path (e.g. Subject/Topic/Name).',
+        )
+    if len(matches) > 1:
+        root = _vault()
+        options = ', '.join(sorted(m.relative_to(root).as_posix() for m in matches))
+        return None, ToolResult(
+            False,
+            f"Multiple notes named '{note_ref}' found: {options}. "
+            'Pass the full vault-relative path to disambiguate.',
+        )
+    return matches[0], None
 
 
 def _normalize_folder_path(relative_path: str) -> str:
@@ -150,28 +169,8 @@ def _require_existing_folder(folder: str) -> tuple[Optional[Path], Optional[Tool
 
 
 # ---------------------------------------------------------------------------
-# Frontmatter + wikilink helpers
+# Wikilink helpers
 # ---------------------------------------------------------------------------
-
-def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
-    if not YAML_AVAILABLE or not content.startswith('---'):
-        return {}, content
-    match = re.match(r'^---\s*\n(.*?)\n---\s*\n', content, re.DOTALL)
-    if not match:
-        return {}, content
-    try:
-        meta: dict[str, Any] = yaml.safe_load(match.group(1)) or {}
-    except yaml.YAMLError:
-        meta = {}
-    return meta, content[match.end():]
-
-
-def _serialize_frontmatter(meta: dict[str, Any], body: str) -> str:
-    if not meta:
-        return body
-    fm = yaml.dump(meta, default_flow_style=False, allow_unicode=True).strip()
-    return f'---\n{fm}\n---\n\n{body}'
-
 
 def _extract_wikilinks(content: str) -> list[str]:
     return list(dict.fromkeys(
@@ -207,11 +206,11 @@ _VISION_MODE_NAMES: Final[tuple[str, ...]] = ('ocr', 'describe', 'full')
 
 def _vision_prompt(mode: str) -> Optional[str]:
     """Return the vision prompt for *mode*, or ``None`` if the mode is unknown."""
-    v = get_context().defaults.vision
+    vision = get_context().defaults.vision
     prompts: dict[str, str] = {
-        'ocr': v.ocr,
-        'describe': v.describe,
-        'full': v.full,
+        'ocr': vision.ocr,
+        'describe': vision.describe,
+        'full': vision.full,
     }
     return prompts.get(mode)
 
@@ -219,6 +218,16 @@ def _vision_prompt(mode: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # Tool functions
 # ---------------------------------------------------------------------------
+
+def get_current_time() -> ToolResult:
+    """Return the current local date, time-of-day, and timezone."""
+    clock = datetime.now().astimezone()
+    formatted = clock.strftime('%Y-%m-%d %H:%M:%S')
+    tz = clock.strftime('%Z')
+    offset = clock.strftime('%z')
+    tz_part = f'{tz}, {offset}' if tz and offset and tz != offset else (tz or offset)
+    return ToolResult(True, f'Current local time: {formatted} ({tz_part})')
+
 
 def list_directory(relative_path: str = '') -> ToolResult:
     """
@@ -229,8 +238,6 @@ def list_directory(relative_path: str = '') -> ToolResult:
     Use this to orient when the vault layout is unknown; prefer read_note or
     search_notes when you already have a path or keyword.
     """
-    vault = _vault()
-    lim = get_context().defaults.limits
     target = resolve_in_vault(relative_path)
     if target is None:
         return ToolResult(False, 'Access denied: path escapes the vault boundary.')
@@ -239,22 +246,24 @@ def list_directory(relative_path: str = '') -> ToolResult:
     if not target.is_dir():
         return ToolResult(False, f"'{relative_path}' is a file. Use read_note instead.")
 
+    subfolder_counts = _catalog().count_notes_by_subfolder(target)
     folders: list[str] = []
     notes: list[str] = []
     images: list[str] = []
     others: list[str] = []
+    allowed_images = _image_suffixes()
     for item in sorted(target.iterdir()):
         if item.name.startswith('.'):
             continue
         if item.is_dir():
-            note_count = _catalog().count_notes_under(item)
+            note_count = subfolder_counts.get(item.name, 0)
             folders.append(f'📁 {item.name}/  ({note_count} note(s))')
-        elif item.suffix == '.md':
+        elif item.suffix.lower() == '.md':
             notes.append(f'📄 {item.name}')
-        elif item.suffix.lower() in _image_suffixes():
+        elif item.suffix.lower() in allowed_images:
             images.append(f'🖼 {item.name}')
         else:
-            others.append(item.name)
+            others.append(f'📎 {item.name}')
 
     label = relative_path or '(Vault Root)'
     lines = [f'Contents of /{label}:']
@@ -263,16 +272,7 @@ def list_directory(relative_path: str = '') -> ToolResult:
     if images:
         lines.append('Images (vault-relative path: folder above + filename → read_image):')
         lines.extend(images)
-    if others:
-        cap = lim.max_list_other_files
-        others.sort()
-        rest = others[cap:]
-        for name in others[:cap]:
-            lines.append(f'📎 {name}')
-        if rest:
-            lines.append(
-                f'  … and {len(rest)} more non-note, non-image file(s) not listed.',
-            )
+    lines.extend(others)
     if not folders and not notes and not images and not others:
         lines.append('  Directory is empty.')
     return ToolResult(True, '\n'.join(lines))
@@ -315,8 +315,8 @@ def delete_folder(relative_path: str, confirm: bool = False) -> ToolResult:
     Deletes an empty folder inside the vault.
 
     ``confirm`` **must** be ``True``; obtain explicit user confirmation first.
-    The folder must contain no notes, subfolders, or other files (hidden dotfiles
-    are ignored). Move or delete contents before removing the folder.
+    The folder must contain no files or subfolders (including hidden dotfiles).
+    Move or delete contents before removing the folder.
     """
     if not confirm:
         return ToolResult(
@@ -335,10 +335,18 @@ def delete_folder(relative_path: str, confirm: bool = False) -> ToolResult:
         return ToolResult(False, f"Folder '{relative_path}' does not exist.")
     if not path.is_dir():
         return ToolResult(False, f"'{relative_path}' is not a folder.")
-    if any(not item.name.startswith('.') for item in path.iterdir()):
+    entries = sorted(item.name for item in path.iterdir())
+    if entries:
+        visible = [name for name in entries if not name.startswith('.')]
+        if visible:
+            return ToolResult(
+                False,
+                f"Folder '{relative_path}' is not empty. Move or delete its contents first.",
+            )
+        hidden_list = ', '.join(entries)
         return ToolResult(
             False,
-            f"Folder '{relative_path}' is not empty. Move or delete its contents first.",
+            f"Folder '{relative_path}' still contains hidden item(s): {hidden_list}.",
         )
     try:
         path.rmdir()
@@ -356,13 +364,9 @@ def read_note(note_title: str, start_line: int = 1, max_lines: int = 0) -> ToolR
     ``max_lines=0`` returns the entire file. The result appends an outgoing-links
     list at the end so you can see which other notes this one references.
     """
-    path = _resolve_note_path(note_title)
-    if not path:
-        return ToolResult(
-            False,
-            f"Note '{note_title}' not found. Use list_directory, then pass "
-            'either the file name or the full vault-relative path (e.g. Subject/Topic/Name).',
-        )
+    path, err = _resolve_note_or_error(note_title)
+    if err is not None or path is None:
+        return err or ToolResult(False, f"Note '{note_title}' not found.")
     try:
         content = _read_vault_text(path)
         links = _extract_wikilinks(content)
@@ -372,17 +376,23 @@ def read_note(note_title: str, start_line: int = 1, max_lines: int = 0) -> ToolR
         if total == 0:
             body = ''
         else:
-            clamped_start = max(1, min(start_line, total))
+            if start_line > total:
+                return ToolResult(
+                    False,
+                    f"start_line ({start_line}) exceeds note length ({total} lines) "
+                    f"for '{note_title}'.",
+                )
+            effective_start = max(1, start_line)
             if max_lines <= 0:
-                body_lines = lines[clamped_start - 1:]
+                body_lines = lines[effective_start - 1:]
             else:
-                body_lines = lines[clamped_start - 1 : clamped_start - 1 + max_lines]
+                body_lines = lines[effective_start - 1:effective_start - 1 + max_lines]
             body = '\n'.join(body_lines)
             if max_lines > 0:
-                end_line = clamped_start - 1 + len(body_lines)
+                end_line = effective_start - 1 + len(body_lines)
                 if end_line < total:
                     slice_footer = (
-                        f'\n\n…[lines {clamped_start}–{end_line} of {total}; '
+                        f'\n\n…[lines {effective_start}–{end_line} of {total}; '
                         f'use start_line={end_line + 1} to continue]'
                     )
         link_suffix = f'\n\n---\n[Outgoing links: {", ".join(links)}]' if links else ''
@@ -405,6 +415,7 @@ def create_note(note_title: str, content: str, folder: str = '') -> ToolResult:
     dest_dir, folder_err = _require_existing_folder(folder)
     if folder_err:
         return folder_err
+    assert dest_dir is not None
     path = dest_dir / filename
     try:
         assert_in_vault(path)
@@ -413,7 +424,7 @@ def create_note(note_title: str, content: str, folder: str = '') -> ToolResult:
     if path.exists():
         return ToolResult(False, f"'{note_title}' already exists. Use edit_note to modify it.")
     try:
-        path.write_text(content, encoding=_encoding())
+        atomic_write_text(path, content, encoding=_encoding())
         _catalog().on_note_changed(path, path_changed=True)
         return ToolResult(True, f"Created '{path.relative_to(vault)}'.")
     except OSError as exc:
@@ -429,27 +440,29 @@ def edit_note(note_title: str, content: str, mode: str = 'append') -> ToolResult
     - ``prepend``   — insert *content* before the body, after any YAML frontmatter.
     - ``overwrite`` — replace the entire file; use only when a full rewrite is needed.
 
-    Same Markdown link rules as ``create_note``: percent-encode spaces in inline
-    link targets when pointing at paths that contain them.
+    For targeted changes inside an existing note, prefer ``patch_note``.
     """
-    path = _resolve_note_path(note_title)
-    if not path:
-        return ToolResult(False, f"Note '{note_title}' not found.")
-    enc = _encoding()
+    path, err = _resolve_note_or_error(note_title)
+    if err is not None or path is None:
+        return err or ToolResult(False, f"Note '{note_title}' not found.")
+    encoding = _encoding()
     try:
         if mode == 'overwrite':
-            path.write_text(content, encoding=enc)
+            atomic_write_text(path, content, encoding=encoding)
         elif mode == 'append':
             existing = _read_vault_text(path)
-            path.write_text(existing.rstrip() + '\n\n' + content, encoding=enc)
+            updated = (
+                f'{existing.rstrip()}\n\n{content}'
+                if existing.strip()
+                else content
+            )
+            atomic_write_text(path, updated, encoding=encoding)
         elif mode == 'prepend':
             existing = _read_vault_text(path)
-            meta, body = _parse_frontmatter(existing)
-            new_body = content + '\n\n' + body
-            path.write_text(
-                _serialize_frontmatter(meta, new_body) if meta else new_body,
-                encoding=enc,
-            )
+            meta, body = parse_frontmatter(existing)
+            new_body = f'{content}\n\n{body}' if body.strip() else content
+            updated = serialize_frontmatter(meta, new_body) if meta else new_body
+            atomic_write_text(path, updated, encoding=encoding)
         else:
             return ToolResult(
                 False,
@@ -461,19 +474,56 @@ def edit_note(note_title: str, content: str, mode: str = 'append') -> ToolResult
         return ToolResult(False, f'Could not edit note. {exc}')
 
 
+def patch_note(note_title: str, old_text: str, new_text: str) -> ToolResult:
+    """
+    Replace one exact passage in an existing note without rewriting the whole file.
+
+    ``old_text`` must match exactly once in the note; if it matches zero times
+    or multiple times, include more surrounding context and retry.
+    """
+    if not old_text:
+        return ToolResult(False, 'old_text must be a non-empty string.')
+    path, err = _resolve_note_or_error(note_title)
+    if err is not None or path is None:
+        return err or ToolResult(False, f"Note '{note_title}' not found.")
+    encoding = _encoding()
+    try:
+        existing = _read_vault_text(path)
+        occurrences = existing.count(old_text)
+        if occurrences == 0:
+            return ToolResult(
+                False,
+                f"Text to replace was not found in '{note_title}'. "
+                'Read the note first and copy the exact passage.',
+            )
+        if occurrences > 1:
+            return ToolResult(
+                False,
+                f"Text to replace matched {occurrences} times in '{note_title}'. "
+                'Include more surrounding lines so the match is unique.',
+            )
+        updated = existing.replace(old_text, new_text, 1)
+        atomic_write_text(path, updated, encoding=encoding)
+        _catalog().on_note_changed(path)
+        return ToolResult(True, f"Patched '{note_title}' (1 replacement).")
+    except OSError as exc:
+        return ToolResult(False, f'Could not patch note. {exc}')
+
+
 def move_note(note_title: str, destination_folder: str) -> ToolResult:
     """
     Moves a note to another folder inside the vault.
 
     The destination folder must already exist — use ``create_folder`` first.
     """
-    path = _resolve_note_path(note_title)
-    if not path:
-        return ToolResult(False, f"Note '{note_title}' not found.")
+    path, err = _resolve_note_or_error(note_title)
+    if err is not None or path is None:
+        return err or ToolResult(False, f"Note '{note_title}' not found.")
     vault = _vault()
     dest_dir, folder_err = _require_existing_folder(destination_folder)
     if folder_err:
         return folder_err
+    assert dest_dir is not None
     dest_path = dest_dir / path.name
     try:
         assert_in_vault(dest_path)
@@ -502,7 +552,7 @@ def delete_note(note_title: str, confirm: bool = False) -> ToolResult:
     Deletes a note permanently.
 
     ``confirm`` **must** be ``True``; the agent must obtain explicit user
-    confirmation before passing this flag.  Calling with the default
+    confirmation before passing this flag. Calling with the default
     ``confirm=False`` is intentionally a no-op error so that accidental or
     un-confirmed deletions are impossible.
     """
@@ -513,9 +563,9 @@ def delete_note(note_title: str, confirm: bool = False) -> ToolResult:
             'confirmation. Ask the user to confirm, then call delete_note with '
             'confirm=true.',
         )
-    path = _resolve_note_path(note_title)
-    if not path:
-        return ToolResult(False, f"Note '{note_title}' not found.")
+    path, err = _resolve_note_or_error(note_title)
+    if err is not None or path is None:
+        return err or ToolResult(False, f"Note '{note_title}' not found.")
     try:
         path.unlink()
         _catalog().on_note_changed(path, deleted=True)
@@ -528,40 +578,24 @@ def search_notes(query: str, case_sensitive: bool = False) -> ToolResult:
     """
     Full-text search across all markdown notes, including filename stems.
 
-    Returns up to ``max_search_results`` matches with a short snippet per line.
+    Returns every matching filename and line from the indexed vault catalog.
     Prefer this over manually browsing with list_directory when looking for
     notes by topic, keyword, or title fragment.
     """
-    ctx = get_context()
-    lim = ctx.defaults.limits
-    results: list[str] = []
-    cap = lim.max_search_results
-    snip = lim.search_snippet_chars
-    per_file_cap = lim.max_matches_per_file
     hits = _catalog().search_text(query, case_sensitive=case_sensitive)
-    file_hits: dict[str, int] = {}
+    if not hits:
+        return ToolResult(True, f"No notes found containing '{query}'.")
+    results: list[str] = []
     for hit in hits:
         if hit.kind == 'filename':
             results.append(f'  [{hit.rel_path}]  ← filename match')
-            if len(results) >= cap:
-                break
-            continue
-        n = file_hits.get(hit.rel_path, 0)
-        if n >= per_file_cap:
-            continue
-        results.append(
-            f'  [{hit.rel_path}] line {hit.line_number}: {hit.line_text[:snip]}',
-        )
-        file_hits[hit.rel_path] = n + 1
-        if len(results) >= cap:
-            results.append(f'  … truncated at {cap} results.')
-            return ToolResult(
-                True, f"Search for '{query}':\n" + '\n'.join(results),
+        else:
+            results.append(
+                f'  [{hit.rel_path}] line {hit.line_number}: {hit.line_text}',
             )
-    if not results:
-        return ToolResult(True, f"No notes found containing '{query}'.")
     return ToolResult(
-        True, f"Search for '{query}' ({len(results)} match(es)):\n" + '\n'.join(results),
+        True,
+        f"Search for '{query}' ({len(results)} match(es)):\n" + '\n'.join(results),
     )
 
 
@@ -569,13 +603,11 @@ def get_backlinks(note_title: str) -> ToolResult:
     """
     Find all notes that [[wikilink]] to the given note title.
 
-    Reads every file in the vault — use only when you specifically need the
-    backlink graph; prefer search_notes for general keyword lookups.
+    Uses the indexed vault catalog and matches aliases, heading anchors, and
+    folder-qualified links.
     """
     target = note_title.removesuffix('.md')
-    backlinks: list[str] = [
-        f'  📄 {rel}' for rel in _catalog().backlinks(target)
-    ]
+    backlinks = [f'  📄 {rel}' for rel in _catalog().backlinks(target)]
     if not backlinks:
         return ToolResult(True, f"No backlinks found for '[[{target}]]'.")
     return ToolResult(
@@ -593,15 +625,15 @@ def update_frontmatter(note_title: str, metadata: dict[str, Any]) -> ToolResult:
     """
     if not YAML_AVAILABLE:
         return ToolResult(False, 'PyYAML is not installed. Run: pip install PyYAML')
-    path = _resolve_note_path(note_title)
-    if not path:
-        return ToolResult(False, f"Note '{note_title}' not found.")
-    enc = _encoding()
+    path, err = _resolve_note_or_error(note_title)
+    if err is not None or path is None:
+        return err or ToolResult(False, f"Note '{note_title}' not found.")
+    encoding = _encoding()
     try:
         content = _read_vault_text(path)
-        existing_meta, body = _parse_frontmatter(content)
+        existing_meta, body = parse_frontmatter(content)
         existing_meta.update(metadata)
-        path.write_text(_serialize_frontmatter(existing_meta, body), encoding=enc)
+        atomic_write_text(path, serialize_frontmatter(existing_meta, body), encoding=encoding)
         _catalog().on_note_changed(path)
         return ToolResult(True, f"Frontmatter updated on '{note_title}'.")
     except OSError as exc:
@@ -612,7 +644,7 @@ def read_image(relative_path: str, mode: str = 'full') -> ToolResult:
     """OCR or describe an image inside the vault via the vision model."""
     ctx = get_context()
     vault = _vault()
-    lim = ctx.defaults.limits
+    limits = ctx.defaults.limits
     raw = relative_path.strip().replace('\\', '/').lstrip('/')
     path = resolve_in_vault(raw)
     if path is None:
@@ -628,55 +660,55 @@ def read_image(relative_path: str, mode: str = 'full') -> ToolResult:
             f'Supported: {", ".join(sorted(allowed))}',
         )
     try:
-        data = path.read_bytes()
+        image_bytes = path.read_bytes()
     except OSError as exc:
         return ToolResult(False, f'Could not read image. {exc}')
-    if len(data) > lim.image_max_bytes:
+    if len(image_bytes) > limits.image_max_bytes:
         return ToolResult(
             False,
-            f'Image too large ({len(data)} bytes). '
-            f'Maximum is {lim.image_max_bytes} bytes.',
+            f'Image too large ({len(image_bytes)} bytes). '
+            f'Maximum is {limits.image_max_bytes} bytes.',
         )
     prompt = _vision_prompt(mode)
     if prompt is None:
         valid = ', '.join(sorted(_VISION_MODE_NAMES))
         return ToolResult(False, f"Unknown mode '{mode}'. Valid: {valid}.")
-    b64 = base64.b64encode(data).decode('ascii')
-    vm = active_vision_model()
-    from brain.ui import render as _ui
-
-    wait = _ui.generation_wait_start(ctx.defaults.ui.cli_vision_wait_message)
-    timeout_s = float(lim.vision_timeout_seconds)
+    encoded_image = base64.b64encode(image_bytes).decode('ascii')
+    vision_model = active_vision_model()
+    timeout_seconds = float(limits.vision_timeout_seconds)
     try:
-        vr = call_with_timeout(
+        response = call_with_timeout(
             lambda: ctx.ollama_client.chat(
-                model=vm,
-                messages=[{'role': 'user', 'content': prompt, 'images': [b64]}],
+                model=vision_model,
+                messages=[{'role': 'user', 'content': prompt, 'images': [encoded_image]}],
                 stream=False,
             ),
-            timeout_s,
+            timeout_seconds,
         )
     except TimeoutError:
         return ToolResult(
             False,
-            f'Vision request timed out after {lim.vision_timeout_seconds}s. '
+            f'Vision request timed out after {limits.vision_timeout_seconds}s. '
             'Try a smaller image or different model.',
         )
     except Exception as exc:
         return ToolResult(
             False,
-            f'Vision request failed ({vm}). {exc}. '
+            f'Vision request failed ({vision_model}). {exc}. '
             'Ensure the model supports images or set --vision-model / '
             'OLLAMA_VISION_MODEL.',
         )
-    finally:
-        wait.finish()
-    msg = msg_to_dict(vr['message'])
+    raw_msg = (
+        response.get('message')
+        if isinstance(response, dict)
+        else getattr(response, 'message', None)
+    )
+    msg = msg_to_dict(raw_msg or {})
     text = (msg.get('content') or '').strip()
     if not text:
         return ToolResult(False, 'Vision model returned empty content.')
     rel = path.relative_to(vault)
-    return ToolResult(True, f'[Image: {rel} | model={vm} | mode={mode}]\n\n{text}')
+    return ToolResult(True, f'[Image: {rel} | model={vision_model} | mode={mode}]\n\n{text}')
 
 
 def rename_note(note_title: str, new_title: str) -> ToolResult:
@@ -684,12 +716,12 @@ def rename_note(note_title: str, new_title: str) -> ToolResult:
     Rename a note in place (same folder, new filename).
 
     Automatically updates all [[wikilinks]] pointing to the old title across
-    the vault. Use move_note instead if you want to change the folder.
+    the vault (preserving folder prefix, #heading anchors, and |aliases).
+    Use move_note instead if you want to change the folder.
     """
-    path = _resolve_note_path(note_title)
-    if not path:
-        return ToolResult(False, f"Note '{note_title}' not found.")
-    vault = _vault()
+    path, err = _resolve_note_or_error(note_title)
+    if err is not None or path is None:
+        return err or ToolResult(False, f"Note '{note_title}' not found.")
     dest = path.parent / _ensure_md(new_title)
     try:
         assert_in_vault(dest)
@@ -704,27 +736,19 @@ def rename_note(note_title: str, new_title: str) -> ToolResult:
         _catalog().on_note_changed(dest, path_changed=True, former_path=former)
     except OSError as exc:
         return ToolResult(False, f'Could not rename note. {exc}')
-    updated = _update_wikilinks(old_stem, dest.stem)
-    suffix = f' Updated [[links]] in {updated} other note(s).' if updated else ''
+    updated_count = _update_wikilinks(old_stem, dest.stem)
+    suffix = f' Updated [[links]] in {updated_count} other note(s).' if updated_count else ''
     return ToolResult(True, f"Renamed '{note_title}' → '{dest.name}'.{suffix}")
 
 
 def search_by_tag(tag: str) -> ToolResult:
     """
-    Find all notes whose YAML frontmatter ``tags`` field contains the given tag.
+    Find all notes matching *tag* in YAML frontmatter or inline ``#tags``.
 
-    Matching is case-insensitive. Tags may be stored as a YAML list
-    (``tags: [python, tutorial]``) or a comma-separated string. Pair with
-    update_frontmatter to add or change tags.
+    Matching is case-insensitive, ignores leading ``#``, and supports nested
+    tags (searching ``flashcards`` matches ``#flashcards/subdeck``).
     """
-    if not YAML_AVAILABLE:
-        return ToolResult(False, 'PyYAML is not installed. Run: pip install PyYAML')
-    lim = get_context().defaults.limits
-    matches: list[str] = []
-    for rel in _catalog().search_tag(tag):
-        matches.append(f'  📄 {rel}')
-        if len(matches) >= lim.max_search_results:
-            break
+    matches = [f'  📄 {rel}' for rel in _catalog().search_tag(tag)]
     if not matches:
         return ToolResult(True, f"No notes found with tag '{tag}'.")
     return ToolResult(
@@ -734,29 +758,35 @@ def search_by_tag(tag: str) -> ToolResult:
 
 
 def _update_wikilinks(old_stem: str, new_stem: str) -> int:
-    """Replace [[old_stem]] with [[new_stem]] across all vault notes. Returns files changed."""
+    """Replace ``[[old_stem...]]`` with ``[[new_stem...]]`` across all notes."""
     if old_stem == new_stem:
         return 0
-    pat = re.compile(
-        r'\[\[' + re.escape(old_stem) + r'(\|[^\]]+)?\]\]',
+    pattern = re.compile(
+        r'\[\[([^\]|#\n]+/)?'
+        + re.escape(old_stem)
+        + r'(#[^\]|\n]*)?(\|[^\]]*)?\]\]',
         re.IGNORECASE,
     )
-    enc = _encoding()
-    changed = 0
+    encoding = _encoding()
+    updated_paths: list[Path] = []
     for note_path in iter_vault_notes():
         try:
             content = _read_vault_text(note_path)
         except OSError:
             continue
-        new_content = pat.sub(lambda m: f'[[{new_stem}{m.group(1) or ""}]]', content)
+        new_content = pattern.sub(
+            lambda m: f'[[{m.group(1) or ""}{new_stem}{m.group(2) or ""}{m.group(3) or ""}]]',
+            content,
+        )
         if new_content != content:
             try:
-                note_path.write_text(new_content, encoding=enc)
-                _catalog().on_note_changed(note_path)
-                changed += 1
+                atomic_write_text(note_path, new_content, encoding=encoding)
+                updated_paths.append(note_path)
             except OSError as exc:
                 logger.warning('Could not write wikilink update to %s: %s', note_path, exc)
-    return changed
+    if updated_paths:
+        _catalog().on_notes_changed(updated_paths)
+    return len(updated_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -767,12 +797,14 @@ def _update_wikilinks(old_stem: str, new_stem: str) -> int:
 CONTENT_HEAVY_TOOLS: Final[frozenset[str]] = frozenset({'create_note', 'edit_note'})
 
 TOOL_MAP: dict[str, Callable[..., ToolResult]] = {
+    'get_current_time': get_current_time,
     'list_directory': list_directory,
     'create_folder': create_folder,
     'delete_folder': delete_folder,
     'read_note': read_note,
     'create_note': create_note,
     'edit_note': edit_note,
+    'patch_note': patch_note,
     'move_note': move_note,
     'rename_note': rename_note,
     'delete_note': delete_note,

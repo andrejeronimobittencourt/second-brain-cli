@@ -11,9 +11,9 @@ from brain.ui.render import (
     begin_answer_stream,
     cancel_answer_stream,
     end_answer_stream,
+    escape_rich_markup,
     format_tool_call_line,
     preview_tool_args_for_terminal,
-    print_thinking,
     write_answer_delta,
 )
 
@@ -28,7 +28,6 @@ def test_preview_truncates_create_note_content():
     out = preview_tool_args_for_terminal(
         'create_note',
         {'note_title': 'T', 'folder': 'F', 'content': long},
-        content_preview_chars=100,
     )
     assert out['note_title'] == 'T'
     assert out['folder'] == 'F'
@@ -41,7 +40,6 @@ def test_preview_multiline_content_shows_char_count_only():
     out = preview_tool_args_for_terminal(
         'create_note',
         {'note_title': 'T', 'content': content},
-        content_preview_chars=80,
     )
     assert out['content'] == f'{len(content)} chars'
     assert 'First line' not in out['content']
@@ -52,18 +50,13 @@ def test_preview_short_singleline_shows_char_count_only():
     out = preview_tool_args_for_terminal(
         'edit_note',
         {'note_title': 'T', 'content': content, 'mode': 'append'},
-        content_preview_chars=80,
     )
     assert out['content'] == f'{len(content)} chars'
 
 
 def test_preview_passes_through_other_tools():
     args = {'query': 'x'}
-    assert preview_tool_args_for_terminal(
-        'search_notes',
-        args,
-        content_preview_chars=APP_DEFAULTS.limits.tool_call_content_preview_chars,
-    ) == args
+    assert preview_tool_args_for_terminal('search_notes', args) == args
 
 
 def test_format_tool_call_line_wraps_long_args():
@@ -73,7 +66,6 @@ def test_format_tool_call_line_wraps_long_args():
         {'query': long_query},
         width=60,
         max_arg_chars=512,
-        content_preview_chars=80,
     )
     assert line.startswith('  ⚙  ')
     assert line.count('\n') >= 1
@@ -90,7 +82,6 @@ def test_format_tool_call_line_create_note_no_body_preview():
         },
         width=80,
         max_arg_chars=512,
-        content_preview_chars=80,
     )
     assert '2500 chars' in line
     assert 'word' not in line
@@ -103,10 +94,10 @@ def test_answer_stream_uses_repl_display_sink(ctx, monkeypatch):
     _wire_repl_sink(ctx, sink)
 
     live_cls = MagicMock()
-    monkeypatch.setattr('brain.ui.render.Live', live_cls)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.Live', live_cls)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}:md={markdown}\n',
     )
 
@@ -116,16 +107,16 @@ def test_answer_stream_uses_repl_display_sink(ctx, monkeypatch):
 
     live_cls.assert_not_called()
     formatted = sink.get_transcript_formatted_text()
-    assert 'PANEL:hello:md=False' in str(formatted)
+    assert 'PANEL:hello:md=True' in str(formatted)
 
 
 def test_two_turn_ui_streams_stay_separate(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}:md={markdown}\n',
     )
 
@@ -139,8 +130,8 @@ def test_two_turn_ui_streams_stay_separate(ctx, monkeypatch):
     end_answer_stream(final_content='World')
 
     transcript = str(sink.get_transcript_formatted_text())
-    assert 'PANEL:Hello:md=False' in transcript
-    assert 'PANEL:World:md=False' in transcript
+    assert 'PANEL:Hello:md=True' in transcript
+    assert 'PANEL:World:md=True' in transcript
     assert 'PANEL:HelloWorld' not in transcript
 
 
@@ -148,9 +139,9 @@ def test_cancel_answer_stream_drops_empty_panel(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     render = MagicMock(return_value='PANEL:empty\n')
-    monkeypatch.setattr('brain.ui.render.render_answer_panel_to_ansi', render)
+    monkeypatch.setattr('brain.ui.format.render_answer_panel_to_ansi', render)
 
     begin_answer_stream()
     cancel_answer_stream()
@@ -163,8 +154,8 @@ def test_render_thinking_panel_to_ansi_smoke(ctx, monkeypatch):
     from rich.console import Console
     from rich.theme import Theme
 
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
-    monkeypatch.setattr('brain.ui.render._panel_outer_width', lambda: 80)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format._panel_outer_width', lambda: 80)
     ctx.console = Console(
         theme=Theme(dict(ctx.defaults.ui.rich_theme)),
         force_terminal=True,
@@ -181,8 +172,8 @@ def test_render_answer_panel_to_ansi_smoke(ctx, monkeypatch):
     from rich.console import Console
     from rich.theme import Theme
 
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
-    monkeypatch.setattr('brain.ui.render._panel_outer_width', lambda: 80)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format._panel_outer_width', lambda: 80)
     ctx.console = Console(
         theme=Theme(dict(ctx.defaults.ui.rich_theme)),
         force_terminal=True,
@@ -199,9 +190,9 @@ def test_end_thinking_stream_commits_filtered_display(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     monkeypatch.setattr(
-        'brain.ui.render.render_thinking_panel_to_ansi',
+        'brain.ui.format.render_thinking_panel_to_ansi',
         lambda content, markdown=False: f'THINK:{content}\n',
     )
 
@@ -217,8 +208,8 @@ def test_end_thinking_stream_commits_filtered_display(ctx, monkeypatch):
 
 
 def test_panel_line_counts_match_for_short_text(ctx, monkeypatch):
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
-    monkeypatch.setattr('brain.ui.render._panel_outer_width', lambda: 60)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format._panel_outer_width', lambda: 60)
 
     from brain.ui.render import render_answer_panel_to_ansi, render_thinking_panel_to_ansi
 
@@ -233,8 +224,8 @@ def test_panel_line_counts_match_for_short_text(ctx, monkeypatch):
 
 def test_answer_finalize_keeps_same_panel_height_as_stream(ctx, monkeypatch):
     """Finalize must not switch to markdown and inflate the Second Brain panel."""
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
-    monkeypatch.setattr('brain.ui.render._panel_outer_width', lambda: 60)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format._panel_outer_width', lambda: 60)
 
     from brain.ui.render import render_answer_panel_to_ansi
 
@@ -246,31 +237,48 @@ def test_answer_finalize_keeps_same_panel_height_as_stream(ctx, monkeypatch):
     assert len(markdown_finalize.splitlines()) >= len(streaming.splitlines())
 
 
+def test_thinking_and_answer_panels_have_equal_width(ctx, monkeypatch):
+    """Plain Reasoning/streaming panels and Markdown answer panels must match terminal width."""
+    from rich.console import Console
+    from rich.theme import Theme
+
+    from brain.ui.format import _plain_from_ansi, render_answer_panel_to_ansi, render_thinking_panel_to_ansi
+
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format._panel_outer_width', lambda: 70)
+    ctx.console = Console(
+        theme=Theme(dict(ctx.defaults.ui.rich_theme)),
+        force_terminal=True,
+        color_system='standard',
+    )
+    thinking_top = _plain_from_ansi(render_thinking_panel_to_ansi('Hi.', markdown=False)).splitlines()[0]
+    answer_top = _plain_from_ansi(render_answer_panel_to_ansi('Hi.', markdown=True)).splitlines()[0]
+    assert len(thinking_top) == len(answer_top)
+
+
 def test_thinking_stream_commits_before_answer(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     monkeypatch.setattr(
-        'brain.ui.render.render_thinking_panel_to_ansi',
+        'brain.ui.format.render_thinking_panel_to_ansi',
         lambda content, markdown=False: f'THINK:{content}\n',
     )
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}:md={markdown}\n',
     )
 
     from brain.ui.render import (
         begin_answer_stream,
-        begin_thinking_stream,
         end_answer_stream,
         end_thinking_stream,
         write_answer_delta,
-        write_thinking_delta,
     )
 
-    begin_thinking_stream()
-    write_thinking_delta('Reasoning')
+    sink.begin_thinking_stream()
+    sink.update_thinking_stream('Reasoning', raw='Reasoning')
     end_thinking_stream()
     begin_answer_stream()
     write_answer_delta('Answer')
@@ -279,7 +287,7 @@ def test_thinking_stream_commits_before_answer(ctx, monkeypatch):
 
     transcript = str(sink.get_transcript_formatted_text())
     assert 'THINK:Reasoning' in transcript
-    assert 'PANEL:Answer:md=False' in transcript
+    assert 'PANEL:Answer:md=True' in transcript
     assert transcript.index('THINK:Reasoning') < transcript.index('PANEL:Answer')
 
 
@@ -287,9 +295,9 @@ def test_sync_thinking_display_stream_filters_scaffold(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     monkeypatch.setattr(
-        'brain.ui.render.render_thinking_panel_to_ansi',
+        'brain.ui.format.render_thinking_panel_to_ansi',
         lambda content, markdown=False: f'THINK:{content}\n',
     )
 
@@ -308,36 +316,8 @@ def test_sync_thinking_display_stream_filters_scaffold(ctx, monkeypatch):
     assert 'Visible reasoning grows here.' in shown
 
 
-def test_print_thinking_keeps_live_answer_until_finalize(ctx, monkeypatch):
-    """``--think`` must not drop the streaming answer panel when reasoning renders."""
-    invalidate = MagicMock()
-    sink = ReplDisplaySink(invalidate=invalidate)
-    _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
-    monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
-        lambda content, markdown=False: f'PANEL:{content}:md={markdown}\n',
-    )
-    monkeypatch.setattr(
-        'brain.ui.render.render_thinking_panel_to_ansi',
-        lambda content, markdown=False: f'THINK:{content}\n',
-    )
-
-    begin_answer_stream()
-    write_answer_delta('Hello there')
-    print_thinking('Let me think…')
-
-    assert sink.has_live_answer()
-    transcript = str(sink.get_transcript_formatted_text())
-    assert 'THINK:Let me think…' in transcript
-    assert 'PANEL:Hello there' in transcript
-
-    end_answer_stream(final_content='Hello there')
-    sink.commit_turn()
-
-    transcript = str(sink.get_transcript_formatted_text())
-    assert transcript.count('PANEL:Hello there:md=False') == 1
-    assert 'THINK:Let me think…' in transcript
+def test_escape_rich_markup_escapes_brackets():
+    assert '\\[' in escape_rich_markup('Note [draft].md')
 
 
 def test_print_terminal_info_writes_to_stdout(ctx, monkeypatch):
@@ -360,9 +340,9 @@ def test_print_info_uses_dim_panel(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     monkeypatch.setattr(
-        'brain.ui.render.render_info_panel_to_ansi',
+        'brain.ui.format.render_info_panel_to_ansi',
         lambda content: f'INFO-PANEL:{content}\n',
     )
 
@@ -379,9 +359,9 @@ def test_end_answer_stream_commits_final_when_stream_inactive(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}:md={markdown}\n',
     )
 
@@ -392,14 +372,14 @@ def test_end_answer_stream_commits_final_when_stream_inactive(ctx, monkeypatch):
     end_answer_stream(final_content='Hello')
 
     transcript = str(sink.get_transcript_formatted_text())
-    assert 'PANEL:Hello:md=False' in transcript
+    assert 'PANEL:Hello:md=True' in transcript
 
 
 def test_spinner_renders_in_transcript(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_spinner_to_ansi',
+        'brain.ui.format.render_spinner_to_ansi',
         lambda message, frame: f'SPINNER:{message}:{frame}\n',
     )
 
@@ -413,7 +393,7 @@ def test_spinner_glyph_uses_accent_style(ctx, monkeypatch):
     """REPL spinner glyph uses agent.spinner; message stays agent.info."""
     captured: list[str] = []
     monkeypatch.setattr(
-        'brain.ui.render.render_markup_to_ansi',
+        'brain.ui.format.render_markup_to_ansi',
         lambda markup: captured.append(markup) or 'ANSI\n',
     )
 
@@ -430,9 +410,9 @@ def test_end_answer_stream_skips_blank_panel(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     _wire_repl_sink(ctx, sink)
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
     render = MagicMock(return_value='PANEL: \n')
-    monkeypatch.setattr('brain.ui.render.render_answer_panel_to_ansi', render)
+    monkeypatch.setattr('brain.ui.format.render_answer_panel_to_ansi', render)
 
     begin_answer_stream()
     end_answer_stream()
@@ -458,7 +438,7 @@ def test_repl_streaming_does_not_append_raw_tokens(ctx, monkeypatch):
     append_raw = MagicMock(wraps=sink.append_raw)
     sink.append_raw = append_raw
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}\n',
     )
 

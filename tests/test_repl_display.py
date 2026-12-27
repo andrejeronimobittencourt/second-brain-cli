@@ -15,15 +15,15 @@ def test_stream_updates_render_panel_without_live(ctx, monkeypatch):
     ctx.display = ReplDisplayPort(sink=sink)
 
     render = MagicMock(return_value='[panel]hello[/panel]\n')
-    monkeypatch.setattr('brain.ui.render.render_answer_panel_to_ansi', render)
+    monkeypatch.setattr('brain.ui.format.render_answer_panel_to_ansi', render)
 
     sink.begin_answer_stream()
     sink.update_answer_stream('hello', markdown=False)
     sink.end_answer_stream('hello')
 
     render.assert_any_call('hello', markdown=False)
+    render.assert_any_call('hello', markdown=True)
     assert render.call_count == 2
-    assert all(call.kwargs.get('markdown') is False for call in render.call_args_list)
     text = sink.get_transcript_formatted_text()
     assert '[panel]hello[/panel]' in str(text)
     invalidate.assert_called()
@@ -33,7 +33,7 @@ def test_commit_turn_accumulates_session_history(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}\n',
     )
 
@@ -57,7 +57,7 @@ def test_commit_turn_preserves_uncommitted_live_stream(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}\n',
     )
 
@@ -73,7 +73,7 @@ def test_commit_turn_does_not_duplicate_committed_panel(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}\n',
     )
 
@@ -90,10 +90,10 @@ def test_user_prompt_appears_in_transcript(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_markup_to_ansi',
+        'brain.ui.format.render_markup_to_ansi',
         lambda markup: f'{markup}\n',
     )
-    monkeypatch.setattr('brain.ui.render.repl_transcript_inner_width', lambda: 40)
+    monkeypatch.setattr('brain.ui.format.repl_transcript_inner_width', lambda: 40)
     monkeypatch.setattr(
         'brain.core.sanitize.prewrap_for_terminal',
         lambda text, _inner, _d: text,
@@ -109,9 +109,9 @@ def test_user_prompt_appears_in_transcript(ctx, monkeypatch):
 def test_long_user_prompt_is_wrapped(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
-    monkeypatch.setattr('brain.ui.render.repl_transcript_inner_width', lambda: 20)
+    monkeypatch.setattr('brain.ui.format.repl_transcript_inner_width', lambda: 20)
     monkeypatch.setattr(
-        'brain.ui.render.render_markup_to_ansi',
+        'brain.ui.format.render_markup_to_ansi',
         lambda markup: f'{markup}\n',
     )
 
@@ -126,7 +126,7 @@ def test_transcript_line_count(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_markup_to_ansi',
+        'brain.ui.format.render_markup_to_ansi',
         lambda markup: f'{markup}\n',
     )
 
@@ -164,7 +164,7 @@ def test_cancel_answer_stream_drops_live_panel(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_answer_panel_to_ansi',
+        'brain.ui.format.render_answer_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}\n',
     )
 
@@ -182,8 +182,8 @@ def test_rich_capture_console_applies_theme(ctx, monkeypatch):
 
     from brain.ui.render import render_markup_to_ansi
 
-    monkeypatch.setattr('brain.ui.render.RICH_AVAILABLE', True)
-    monkeypatch.setattr('brain.ui.render._panel_outer_width', lambda: 80)
+    monkeypatch.setattr('brain.ui.format.RICH_AVAILABLE', True)
+    monkeypatch.setattr('brain.ui.format._panel_outer_width', lambda: 80)
     ctx.console = Console(
         theme=Theme(dict(ctx.defaults.ui.rich_theme)),
         force_terminal=True,
@@ -198,7 +198,7 @@ def test_append_info_panel(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_info_panel_to_ansi',
+        'brain.ui.format.render_info_panel_to_ansi',
         lambda content: f'PANEL:{content}\n',
     )
 
@@ -211,7 +211,7 @@ def test_tool_line_not_duplicated_in_activity_strip(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_markup_to_ansi',
+        'brain.ui.format.render_markup_to_ansi',
         lambda markup: f'ANSI:{markup}\n',
     )
 
@@ -224,7 +224,7 @@ def test_visible_transcript_plain_strips_ansi(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_markup_to_ansi',
+        'brain.ui.format.render_markup_to_ansi',
         lambda markup: f'\x1b[1m{markup}\x1b[0m\n',
     )
 
@@ -240,7 +240,7 @@ def test_revert_thinking_commit_removes_panel(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_thinking_panel_to_ansi',
+        'brain.ui.format.render_thinking_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}\n',
     )
 
@@ -256,7 +256,7 @@ def test_end_thinking_stream_replaces_existing_panel(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
     monkeypatch.setattr(
-        'brain.ui.render.render_thinking_panel_to_ansi',
+        'brain.ui.format.render_thinking_panel_to_ansi',
         lambda content, markdown=False: f'PANEL:{content}\n',
     )
 
@@ -271,7 +271,7 @@ def test_end_thinking_stream_replaces_existing_panel(ctx, monkeypatch):
 def test_spinner_appears_in_compose_without_rich(ctx, monkeypatch):
     invalidate = MagicMock()
     sink = ReplDisplaySink(invalidate=invalidate)
-    monkeypatch.setattr('brain.ui.render.render_spinner_to_ansi', lambda *_a, **_k: '')
+    monkeypatch.setattr('brain.ui.format.render_spinner_to_ansi', lambda *_a, **_k: '')
 
     sink.start_spinner('Working…', 'dots')
     plain, _total = sink.visible_transcript_plain(scroll=0, viewport=10)

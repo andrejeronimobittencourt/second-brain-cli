@@ -1,40 +1,78 @@
-"""Rich (or plain) terminal UI bound to ``ApplicationContext``."""
+"""Terminal UI facade bound to ``ApplicationContext`` and ``DisplayPort``."""
 
 from __future__ import annotations
 
 import logging
-import os
-import re
-import shutil
 import sys
-import textwrap
 import threading
-from collections.abc import Callable
-from io import StringIO
 from typing import Any
+
+from brain.core.context import get_context
+from brain.repl.display_port import ReplDisplayPort, active_display_port
+from brain.ui.format import (
+    RICH_AVAILABLE,
+    RICH_STATUS_AVAILABLE,
+    Live,
+    RichStatus,
+    _answer_panel,
+    _panel_outer_width,
+    _plain_from_ansi,
+    _strip_ansi_cursor_motion,
+    escape_rich_markup,
+    format_tool_call_line,
+    plain_answer_block,
+    plain_spinner_line,
+    plain_thinking_block,
+    preview_tool_args_for_terminal,
+    render_answer_panel_to_ansi,
+    render_info_panel_to_ansi,
+    render_markup_to_ansi,
+    render_spinner_to_ansi,
+    render_thinking_panel_to_ansi,
+    repl_transcript_inner_width,
+)
 
 logger = logging.getLogger(__name__)
 
-from brain.core.context import get_context
-from brain.core.defaults import AppDefaults
-from brain.core.sanitize import prewrap_for_terminal
-from brain.core.streaming import merge_stream_content
-from brain.repl.display_port import ReplDisplayPort, TurnPhase, active_display_port
-from brain.vault.tools import CONTENT_HEAVY_TOOLS
-
-_SPINNER_FRAMES = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-
-# Rich may emit cursor-motion codes that break prompt_toolkit FormattedTextControl.
-# Do NOT match SGR color codes (\x1b[…m) — a character class like [Klm] would strip them.
-_ANSI_CURSOR_MOTION_RE = re.compile(
-    r'\x1b\[[0-9;]*[HfABCDEFGJKSTsu]|'
-    r'\x1b\[[0-9;]*K|'
-    r'\x1b\].*?(?:\x07|\x1b\\)|'
-    r'\x1b\?[0-9;]*[hl]|'
-    r'\r',
-)
-
-_ANSI_SGR_RE = re.compile(r'\x1b\[[0-9;]*m')
+__all__ = [
+    'GenerationWaitHandle',
+    'RICH_AVAILABLE',
+    'RICH_STATUS_AVAILABLE',
+    'Live',
+    'RichStatus',
+    '_answer_panel',
+    '_panel_outer_width',
+    '_plain_from_ansi',
+    '_strip_ansi_cursor_motion',
+    'answer_stream_is_active',
+    'begin_answer_stream',
+    'cancel_answer_stream',
+    'cancel_thinking_stream',
+    'end_answer_stream',
+    'end_thinking_stream',
+    'escape_rich_markup',
+    'format_tool_call_line',
+    'generation_wait_start',
+    'plain_answer_block',
+    'plain_spinner_line',
+    'plain_thinking_block',
+    'preview_tool_args_for_terminal',
+    'print_agent',
+    'print_error',
+    'print_info',
+    'print_terminal_info',
+    'print_tool',
+    'render_answer_panel_to_ansi',
+    'render_info_panel_to_ansi',
+    'render_markup_to_ansi',
+    'render_spinner_to_ansi',
+    'render_thinking_panel_to_ansi',
+    'repl_transcript_inner_width',
+    'reveal_thinking_before_answer',
+    'sync_thinking_display_stream',
+    'thinking_stream_is_active',
+    'write_answer_delta',
+]
 
 
 def _repl_display_sink() -> Any:
@@ -43,231 +81,11 @@ def _repl_display_sink() -> Any:
 
 
 def _active_console() -> Any:
-    """
-    Return the Rich console wired to the current ``sys.stdout``.
-
-    Outside the REPL this is the process TTY; inside the REPL, Rich markup is
-    routed through :class:`~brain.repl.display.ReplDisplaySink` instead.
-    """
-    ctx = get_context()
-    con = ctx.console
-    if con is not None:
-        con.file = sys.stdout
-    return con
-
-try:
-    from rich.constrain import Constrain
-    from rich.live import Live
-    from rich.markdown import Markdown
-    from rich.panel import Panel
-
-    RICH_AVAILABLE = True
-except ImportError:
-    RICH_AVAILABLE = False
-    Live = None  # type: ignore[misc, assignment]
-
-try:
-    from rich.status import Status as RichStatus
-
-    RICH_STATUS_AVAILABLE = True
-except ImportError:
-    RichStatus = None  # type: ignore[misc, assignment]
-    RICH_STATUS_AVAILABLE = False
-
-
-def _strip_ansi_cursor_motion(text: str) -> str:
-    """Remove cursor-movement escapes unsuitable for the REPL transcript pane."""
-    if not text:
-        return ''
-    return _ANSI_CURSOR_MOTION_RE.sub('', text)
-
-
-def _plain_from_ansi(text: str) -> str:
-    """Best-effort visible text when prompt_toolkit cannot parse Rich ANSI."""
-    if not text:
-        return ''
-    stripped = _ANSI_SGR_RE.sub('', _strip_ansi_cursor_motion(text))
-    return stripped
-
-
-def _rich_console_for_capture(*, width: int | None = None) -> Any | None:
-    """Build a Rich console that renders into memory instead of the TTY."""
-    ctx = get_context()
-    if not RICH_AVAILABLE or ctx.console is None:
-        return None
-    from rich.console import Console
-    from rich.theme import Theme
-
-    theme = Theme(dict(ctx.defaults.ui.rich_theme))
-    color_system = ctx.console.color_system or 'standard'
-    return Console(
-        file=StringIO(),
-        force_terminal=True,
-        color_system=color_system,
-        width=width or _panel_outer_width(),
-        legacy_windows=False,
-        theme=theme,
-    )
-
-
-def _capture_rich_render(render_fn: Callable[[Any], None]) -> str:
-    """Render via Rich into a captured ANSI string."""
-    con = _rich_console_for_capture()
-    if con is None:
-        return ''
-    render_fn(con)
-    captured = con.file.getvalue()
-    if not captured:
-        return ''
-    stripped = captured.rstrip('\n')
-    cleaned = _strip_ansi_cursor_motion(stripped)
-    visible = cleaned if cleaned.strip() else _plain_from_ansi(stripped)
-    if not visible.strip():
-        return ''
-    return visible + '\n'
-
-
-def plain_spinner_line(message: str, frame: int) -> str:
-    """Plain spinner row when Rich capture is unavailable."""
-    glyph = _SPINNER_FRAMES[frame % len(_SPINNER_FRAMES)]
-    return f'{glyph} {message}\n'
-
-
-def plain_answer_block(content: str) -> str:
-    """Plain assistant panel block for the REPL transcript fallback."""
-    title = get_context().defaults.ui.panel_answer_title
-    return f'\n{title}:\n{content}\n'
-
-
-def plain_thinking_block(content: str) -> str:
-    """Plain reasoning panel block for the REPL transcript fallback."""
-    title = get_context().defaults.ui.panel_reasoning_title
-    return f'\n{title}:\n{content}\n'
-
-
-def render_markup_to_ansi(markup: str) -> str:
-    """Render one Rich markup string to ANSI (no cursor-movement escapes)."""
-    if not markup:
-        return ''
-
-    def _render(con: Any) -> None:
-        con.print(markup, soft_wrap=True, highlight=False)
-
-    return _capture_rich_render(_render)
-
-
-def render_spinner_to_ansi(message: str, frame: int) -> str:
-    """Render one spinner frame for the REPL output pane."""
-    glyph = _SPINNER_FRAMES[frame % len(_SPINNER_FRAMES)]
-    ansi = render_markup_to_ansi(
-        f'[agent.spinner]{glyph}[/] [agent.info]{message}[/]',
-    )
-    if ansi:
-        return ansi if ansi.endswith('\n') else f'{ansi}\n'
-    return plain_spinner_line(message, frame)
-
-
-def _content_panel(
-    content: str,
-    *,
-    title_rich_markup: str,
-    border_style: str,
-    markdown: bool,
-) -> Any:
-    """Build a content-height Rich panel (plain or markdown body)."""
-    d, outer, inner = _markdown_panel_layout()
-    body_text = content if content.strip() else ' '
-    wrapped = prewrap_for_terminal(body_text, inner, d)
-    body: Any = (
-        _constrained_markdown(wrapped, inner)
-        if markdown and content.strip()
-        else wrapped
-    )
-    return Panel(
-        body,
-        title=title_rich_markup,
-        border_style=border_style,
-        width=outer,
-        padding=(0, 1),
-        expand=False,
-    )
-
-
-def render_answer_panel_to_ansi(content: str, *, markdown: bool) -> str:
-    """Render the assistant answer panel to a static ANSI block."""
-    if not RICH_AVAILABLE:
-        title = get_context().defaults.ui.panel_answer_title
-        return f'\n{title}:\n{content}\n'
-    title = get_context().defaults.ui.panel_answer_title
-
-    def _render(con: Any) -> None:
-        t = get_context().defaults.terminal
-        con.print(
-            _content_panel(
-                content,
-                title_rich_markup=f'[agent.name]{title}[/]',
-                border_style='cyan',
-                markdown=markdown,
-            ),
-            crop=t.print_crop,
-            overflow=t.print_overflow,
-            soft_wrap=False,
-        )
-
-    return _capture_rich_render(_render) or plain_answer_block(content)
-
-
-def render_info_panel_to_ansi(content: str) -> str:
-    """Render a dim bordered panel for CLI status messages (``/stats``, etc.)."""
-    if not (content or '').strip():
-        return ''
-    if not RICH_AVAILABLE:
-        return f'{content.strip()}\n'
-
-    def _render(con: Any) -> None:
-        term = get_context().defaults.terminal
-        d, outer, inner = _markdown_panel_layout()
-        wrapped = prewrap_for_terminal(content.strip(), inner, d)
-        con.print(
-            Panel(
-                f'[agent.info]{wrapped}[/]',
-                border_style='dim',
-                width=outer,
-                padding=(0, 1),
-                expand=False,
-            ),
-            crop=term.print_crop,
-            overflow=term.print_overflow,
-            soft_wrap=False,
-        )
-
-    return _capture_rich_render(_render)
-
-
-def render_thinking_panel_to_ansi(content: str, *, markdown: bool = False) -> str:
-    """Render the reasoning panel to a static ANSI block."""
-    if not (content or '').strip():
-        return ''
-    if not RICH_AVAILABLE:
-        title = get_context().defaults.ui.panel_reasoning_title
-        return f'\n[{title}]\n{content}\n'
-    title = get_context().defaults.ui.panel_reasoning_title
-
-    def _render(con: Any) -> None:
-        term = get_context().defaults.terminal
-        con.print(
-            _content_panel(
-                content,
-                title_rich_markup=f'[agent.info]{title}[/]',
-                border_style='dim',
-                markdown=markdown,
-            ),
-            crop=term.print_crop,
-            overflow=term.print_overflow,
-            soft_wrap=False,
-        )
-
-    return _capture_rich_render(_render) or plain_thinking_block(content)
+    """Return the Rich console wired to the current ``sys.stdout``."""
+    console = get_context().console
+    if console is not None:
+        console.file = sys.stdout
+    return console
 
 
 class _PlainLineSpinner:
@@ -281,14 +99,14 @@ class _PlainLineSpinner:
         self._thread.start()
 
     def _run(self) -> None:
-        i = 0
+        frame_index = 0
         while not self._stop.is_set():
-            ch = self._frames[i % len(self._frames)]
-            sys.stdout.write(f'\r{self._message} {ch}\x1b[K')
+            glyph = self._frames[frame_index % len(self._frames)]
+            sys.stdout.write(f'\r{self._message} {glyph}\x1b[K')
             sys.stdout.flush()
             if self._stop.wait(0.1):
                 break
-            i += 1
+            frame_index += 1
 
     def stop(self) -> None:
         self._stop.set()
@@ -313,23 +131,25 @@ class GenerationWaitHandle:
         if self._repl_sink is not None:
             self._repl_sink.start_spinner(message, spinner_name)
             return
-        ctx = get_context()
-        con = _active_console()
+        console = _active_console()
         if (
             RICH_AVAILABLE
             and RICH_STATUS_AVAILABLE
             and RichStatus is not None
-            and con is not None
+            and console is not None
         ):
             try:
                 self._status = RichStatus(
-                    f'[agent.info]{message}[/]',
-                    console=con,
+                    f'[agent.info]{escape_rich_markup(message)}[/]',
+                    console=console,
                     spinner=spinner_name,
                 )
                 self._status.start()
             except Exception:
-                logger.debug('Rich Status spinner unavailable; falling back to plain spinner', exc_info=True)
+                logger.debug(
+                    'Rich Status spinner unavailable; falling back to plain spinner',
+                    exc_info=True,
+                )
                 self._status = None
         if self._status is None and sys.stdout.isatty():
             self._plain = _PlainLineSpinner(message)
@@ -350,277 +170,63 @@ class GenerationWaitHandle:
 
 
 def generation_wait_start(message: str) -> GenerationWaitHandle:
-    """
-    Show a loading line until :meth:`GenerationWaitHandle.finish` runs.
-
-    Uses Rich ``Status`` when a Rich console is configured; otherwise a plain
-    TTY spinner. Does nothing visible when stdout is not a TTY and Rich status
-    is unavailable.
-    """
-    ctx = get_context()
-    spinner = ctx.defaults.terminal.cli_generation_spinner
+    """Show a loading indicator until :meth:`GenerationWaitHandle.finish` runs."""
+    spinner = get_context().defaults.terminal.cli_generation_spinner
     return GenerationWaitHandle(message, spinner)
 
 
-def _panel_outer_width() -> int:
-    ctx = get_context()
-    d = ctx.defaults.terminal
-    pad = d.panel_width_safety_columns
-    if ctx.repl_display is not None:
-        if ctx.repl_terminal_columns > 0:
-            return max(d.panel_min_outer_width, ctx.repl_terminal_columns - pad)
-        return d.panel_fallback_outer_width
-    candidates: list[int] = []
-    for fd in (sys.__stdout__, sys.stdout):
-        try:
-            if fd is not None and hasattr(fd, 'fileno'):
-                candidates.append(shutil.get_terminal_size(fd.fileno()).columns)
-                break
-        except (OSError, AttributeError, ValueError):
-            continue
-    try:
-        candidates.append(shutil.get_terminal_size().columns)
-    except OSError:
-        pass
-    env_c = os.environ.get('COLUMNS', '').strip()
-    if env_c.isdigit():
-        candidates.append(int(env_c))
-    con = ctx.console
-    if con is not None:
-        cw = con.width
-        if cw is not None:
-            candidates.append(cw)
-    if not candidates:
-        return d.panel_fallback_outer_width
-    raw = min(candidates)
-    pad = d.panel_width_safety_columns
-    return max(d.panel_min_outer_width, raw - pad)
-
-
-def repl_transcript_inner_width() -> int:
-    """Usable text width for REPL transcript lines (prompts, wrapped prose)."""
-    d = get_context().defaults
-    outer = _panel_outer_width()
-    margin = d.terminal.panel_inner_margin_columns
-    shrink = d.terminal.panel_prewrap_shrink_columns
-    min_inner = d.terminal.prewrap_min_inner_width
-    return max(min_inner, outer - margin - shrink)
-
-
-def _constrained_markdown(wrapped: str, inner: int) -> Any:
-    """
-    Wrap Markdown so Rich passes a strict max width into layout.
-
-    Without this, Panel children may see a wider ``options.max_width`` than the
-    width used by ``prewrap_for_terminal``, and Markdown (lists, paragraphs) can
-    reflow past the visible panel and look truncated at the terminal edge.
-    """
-    w = max(1, inner)
-    return Constrain(Markdown(wrapped), width=w)
-
-
-def _markdown_panel_layout() -> tuple[AppDefaults, int, int]:
-    """Return ``(defaults, outer_width, inner_width)`` for markdown panels."""
-    d = get_context().defaults
-    outer = _panel_outer_width()
-    margin = d.terminal.panel_inner_margin_columns
-    shrink = d.terminal.panel_prewrap_shrink_columns
-    min_inner = d.terminal.prewrap_min_inner_width
-    inner = max(min_inner, outer - margin - shrink)
-    return d, outer, inner
-
-
-def _render_markdown_panel(
-    content: str,
-    *,
-    title_rich_markup: str,
-    border_style: str,
-    plain_header: str,
-) -> None:
-    """
-    Shared Rich/plain path for assistant answer and thinking panels.
-
-    *plain_header* is printed before *content* on the plain path (for example
-    ``'\\nAnswer:\\n'`` or ``'\\n[Thinking]\\n'``).
-    """
-    ctx = get_context()
-    port = active_display_port()
-    if isinstance(port, ReplDisplayPort):
-        if border_style == 'cyan' and (port.answer_is_active() or port.has_live_answer()):
-            port.end_answer(final_content=content)
-            return
-        if border_style == 'cyan':
-            port.print_agent_panel(content)
-        else:
-            port.print_thinking_panel(content)
-        return
-    if not RICH_AVAILABLE or ctx.console is None:
-        print(f'{plain_header}{content}')
-        return
-    d, outer, inner = _markdown_panel_layout()
-    wrapped = prewrap_for_terminal(content, inner, d)
-    _print_panel_rich(
-        Panel(
-            _constrained_markdown(wrapped, inner),
-            title=title_rich_markup,
-            border_style=border_style,
-            width=outer,
-            padding=(0, 1),
-            expand=False,
-        ),
-    )
-
-
-def _print_panel_rich(panel: Any) -> None:
-    con = _active_console()
-    if con is None:
-        return
-    ctx = get_context()
-    t = ctx.defaults.terminal
-    con.print(
-        panel,
-        crop=t.print_crop,
-        overflow=t.print_overflow,
-        soft_wrap=False,
-    )
-
-
-def _render_agent_panel(content: str) -> None:
-    """Render a pre-sanitized assistant response panel."""
-    title = get_context().defaults.ui.panel_answer_title
-    _render_markdown_panel(
-        content,
-        title_rich_markup=f'[agent.name]{title}[/]',
-        border_style='cyan',
-        plain_header=f'\n{title}:\n',
-    )
-
-
 def print_agent(content: str) -> None:
-    """
-    Render a pre-sanitized assistant response to the terminal.
-
-    Content is expected to have been processed by ``sanitize_assistant_text``
-    before being passed here; this function only handles layout and display.
-    """
-    port = active_display_port()
-    if isinstance(port, ReplDisplayPort):
-        port.print_agent_panel(content)
-        return
-    _render_agent_panel(content)
-
-
-def preview_tool_args_for_terminal(
-    tool_name: str,
-    args: dict[str, Any],
-    *,
-    content_preview_chars: int,
-) -> dict[str, Any]:
-    """
-    Build a shallow copy of tool *args* suitable for terminal logging.
-
-    ``create_note`` / ``edit_note`` show note body size only (no text preview).
-    The file on disk is unchanged — only the CLI preview is shortened.
-    """
-    _ = content_preview_chars
-    if tool_name not in CONTENT_HEAVY_TOOLS:
-        return dict(args)
-    out = dict(args)
-    raw = out.get('content')
-    if isinstance(raw, str) and raw:
-        out['content'] = f'{len(raw)} chars'
-    return out
-
-
-def _format_tool_arg_value(value: Any, *, max_chars: int) -> str:
-    """Render one argument value for the terminal, truncating long ``repr`` strings."""
-    text = repr(value)
-    if len(text) <= max_chars:
-        return text
-    return f'{text[: max(1, max_chars - 1)]}…'
-
-
-def format_tool_call_line(
-    name: str,
-    args: dict[str, Any],
-    *,
-    width: int,
-    max_arg_chars: int,
-    content_preview_chars: int,
-) -> str:
-    """Return a plain tool-call line wrapped to *width* columns."""
-    shown = preview_tool_args_for_terminal(
-        name,
-        args,
-        content_preview_chars=content_preview_chars,
-    )
-    arg_parts = [
-        f'{k}={_format_tool_arg_value(v, max_chars=max_arg_chars)}'
-        for k, v in shown.items()
-    ]
-    inner = f'{name}({", ".join(arg_parts)})'
-    prefix = '  ⚙  '
-    usable = max(24, width)
-    if len(prefix) + len(inner) <= usable:
-        return f'{prefix}{inner}'
-    return textwrap.fill(
-        inner,
-        width=max(16, usable - len(prefix)),
-        initial_indent=prefix,
-        subsequent_indent=' ' * len(prefix),
-        break_long_words=True,
-        break_on_hyphens=False,
-    )
+    """Render a pre-sanitized assistant response to the active display."""
+    active_display_port().print_agent_panel(content)
 
 
 def print_tool(name: str, args: dict[str, Any]) -> None:
     ctx = get_context()
-    d: AppDefaults = ctx.defaults
     plain = format_tool_call_line(
         name,
         args,
         width=repl_transcript_inner_width(),
-        max_arg_chars=d.limits.max_tool_arg_chars,
-        content_preview_chars=d.limits.tool_call_content_preview_chars,
+        max_arg_chars=ctx.defaults.limits.max_tool_arg_chars,
     )
-    line = f'[agent.tool]{plain}[/]'
+    markup = f'[agent.tool]{escape_rich_markup(plain)}[/]'
     sink = _repl_display_sink()
     if sink is not None:
-        sink.append_rich(line)
+        sink.append_rich(markup)
         return
-    if ctx.console:
-        ctx.console.print(f'[agent.tool]{plain}[/]')
+    if ctx.console is not None:
+        ctx.console.print(markup)
     else:
         print(plain)
 
 
-def print_error(msg: str) -> None:
+def print_error(message: str) -> None:
+    safe = escape_rich_markup(message)
     sink = _repl_display_sink()
     if sink is not None:
-        sink.append_rich(f'[agent.error]✗  {msg}[/]')
+        sink.append_rich(f'[agent.error]✗  {safe}[/]')
         return
-    ctx = get_context()
-    if ctx.console:
-        ctx.console.print(f'[agent.error]✗  {msg}[/]')
+    console = get_context().console
+    if console is not None:
+        console.print(f'[agent.error]✗  {safe}[/]')
     else:
-        print(f'ERROR: {msg}')
+        print(f'ERROR: {message}')
 
 
-def print_info(msg: str) -> None:
+def print_info(message: str) -> None:
     sink = _repl_display_sink()
     if sink is not None:
-        sink.append_info_panel(msg)
+        sink.append_info_panel(message)
         return
-    ctx = get_context()
-    if ctx.console:
-        ctx.console.print(f'[agent.info]{msg}[/]')
+    console = get_context().console
+    if console is not None:
+        console.print(f'[agent.info]{escape_rich_markup(message)}[/]')
     else:
-        print(msg)
+        print(message)
 
 
-def print_terminal_info(msg: str) -> None:
+def print_terminal_info(message: str) -> None:
     """Write an info line to the real TTY (for example after the REPL UI exits)."""
-    text = msg.strip()
+    text = message.strip()
     if not text:
         return
     out = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
@@ -629,59 +235,15 @@ def print_terminal_info(msg: str) -> None:
         from rich.console import Console
         from rich.theme import Theme
 
-        con = Console(
+        console = Console(
             file=out,
             force_terminal=True,
             color_system=ctx.console.color_system or 'standard',
             theme=Theme(dict(ctx.defaults.ui.rich_theme)),
         )
-        con.print(f'[agent.info]{text}[/]')
+        console.print(f'[agent.info]{escape_rich_markup(text)}[/]')
         return
     print(text, file=out)
-
-
-def _render_thinking_panel(content: str) -> None:
-    """Render filtered reasoning to the terminal."""
-    t = get_context().defaults.ui.panel_reasoning_title
-    _render_markdown_panel(
-        content,
-        title_rich_markup=f'[agent.info]{t}[/]',
-        border_style='dim',
-        plain_header=f'\n[{t}]\n',
-    )
-
-
-def print_thinking(content: str) -> None:
-    """
-    Render filtered model reasoning to the terminal.
-
-    Applies ``extract_display_thinking`` as a safety net before layout.
-    """
-    if not (content or '').strip():
-        return
-    from brain.core.sanitize import extract_display_thinking, sanitize_assistant_text
-
-    ctx = get_context()
-    extracted = extract_display_thinking(content, streaming=False)
-    if not extracted:
-        return
-    text = sanitize_assistant_text(extracted, ctx)
-    port = active_display_port()
-    if isinstance(port, ReplDisplayPort):
-        port.print_thinking_panel(text)
-        return
-    _render_thinking_panel(text)
-
-
-def _answer_panel(content: str, *, markdown: bool) -> Any:
-    """Build the assistant answer panel for streaming and final render."""
-    title = get_context().defaults.ui.panel_answer_title
-    return _content_panel(
-        content,
-        title_rich_markup=f'[agent.name]{title}[/]',
-        border_style='cyan',
-        markdown=markdown,
-    )
 
 
 def cancel_answer_stream() -> None:
@@ -690,7 +252,7 @@ def cancel_answer_stream() -> None:
 
 
 def begin_answer_stream(*, plain: bool = False) -> None:
-    """Start streaming an assistant reply (Live panel or plain header)."""
+    """Start streaming an assistant reply."""
     active_display_port().begin_answer(plain=plain)
 
 
@@ -700,12 +262,7 @@ def write_answer_delta(text: str) -> None:
 
 
 def end_answer_stream(*, final_content: str | None = None) -> None:
-    """
-    Finish the active answer stream.
-
-    REPL panels stay plain (pre-wrapped) on finalize so height matches the
-    live stream and does not expand when Rich Markdown re-renders the body.
-    """
+    """Finish the active answer stream and commit the finalized panel."""
     active_display_port().end_answer(final_content=final_content)
 
 
@@ -724,39 +281,8 @@ def cancel_thinking_stream() -> None:
     active_display_port().cancel_thinking()
 
 
-def begin_thinking_stream() -> None:
-    """Start streaming model reasoning into the active display port."""
-    port = active_display_port()
-    port.cancel_thinking()
-    if isinstance(port, ReplDisplayPort):
-        port.thinking.active = True
-        port.sink.begin_thinking_stream()
-        port.turn_phase = TurnPhase.STREAMING
-
-
-def write_thinking_delta(text: str) -> None:
-    """Append filtered display text to the active thinking stream (legacy hook)."""
-    port = active_display_port()
-    if isinstance(port, ReplDisplayPort):
-        if not port.thinking.active:
-            port.thinking.active = True
-            port.sink.begin_thinking_stream()
-            port.turn_phase = TurnPhase.STREAMING
-        port.thinking.raw = merge_stream_content(port.thinking.raw, text)
-        port.thinking.display = merge_stream_content(port.thinking.display, text)
-        if port.thinking.display.strip():
-            port._push_thinking_live(port.thinking.display, raw=port.thinking.raw)
-        return
-    if text:
-        port.sync_thinking_display(text, displayed_prefix='')
-
-
 def reveal_thinking_before_answer(raw_thinking: str) -> None:
-    """
-    Progressively show filtered reasoning buffered during a post-tool model hop.
-
-    Called when answer content begins so tool-planning hops never paint a panel.
-    """
+    """Show buffered filtered reasoning immediately before the answer panel."""
     active_display_port().reveal_thinking_before_answer(raw_thinking)
 
 
@@ -771,6 +297,7 @@ def sync_thinking_display_stream(raw_thinking: str, *, displayed_prefix: str) ->
 def end_thinking_stream(*, final_content: str | None = None) -> None:
     """Finish the active reasoning stream and commit the panel."""
     port = active_display_port()
-    thinking = getattr(port, 'thinking', None)
-    raw = thinking.raw if thinking is not None else ''
+    raw = ''
+    if isinstance(port, ReplDisplayPort):
+        raw = port.thinking.raw
     port.commit_thinking(raw, final_content=final_content)

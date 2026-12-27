@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from typing import Final
 
 
-def _latex_pairs_from_map(m: dict[str, str]) -> tuple[tuple[str, str], ...]:
-    return tuple(sorted(m.items(), key=lambda kv: len(kv[0]), reverse=True))
+def _latex_pairs_from_map(symbol_map: dict[str, str]) -> tuple[tuple[str, str], ...]:
+    return tuple(sorted(symbol_map.items(), key=lambda kv: len(kv[0]), reverse=True))
 
 
 _BASE_LATEX: Final[dict[str, str]] = {
@@ -52,18 +52,13 @@ _BASE_LATEX: Final[dict[str, str]] = {
 
 @dataclass(frozen=True)
 class Limits:
+    """LLM context-window, tool-loop, and payload bounds."""
+
     max_context_messages: int = 40
     max_tool_rounds: int = 15
-    max_search_results: int = 20
-    max_matches_per_file: int = 3
-    max_list_other_files: int = 40
-    max_history_messages: int = 200
     image_max_bytes: int = 25 * 1024 * 1024
-    search_snippet_chars: int = 120
     max_tool_arg_chars: int = 512
     vision_timeout_seconds: int = 120
-    # ``create_note`` / ``edit_note`` log body size only (no text preview).
-    tool_call_content_preview_chars: int = 80
     # Tool results sent back to the model (vault reads/search can be large).
     max_tool_result_bytes: int = 12_288
     max_tool_result_lines: int = 400
@@ -96,8 +91,6 @@ class TerminalStyle:
     # Subtract from measured columns (IDE / scrollbars often report width +1).
     panel_width_safety_columns: int = 1
     prewrap_min_inner_width: int = 20
-    hard_wrap_min_line_length: int = 16
-    hard_wrap_space_break_min_fraction: float = 0.66
     rich_soft_wrap: bool = True
     print_crop: bool = False
     print_overflow: str = 'fold'
@@ -107,6 +100,7 @@ class TerminalStyle:
 
 @dataclass(frozen=True)
 class VisionPrompts:
+    # OCR: Optical Character Recognition — extracting visible text from images.
     ocr: str = (
         'Transcribe all visible text in this image accurately (OCR). '
         'Preserve line breaks where meaningful. If there is no text, say so briefly.'
@@ -150,6 +144,7 @@ class ModelStyle:
 class ReplStyle:
     """Interactive REPL line editor and answer streaming."""
 
+    # REPL: Read-Eval-Print Loop — the interactive terminal chat session.
     stream_answers: bool = True
     multiline_input: bool = True
     input_history_filename: str = '.agent_input_history'
@@ -189,15 +184,14 @@ class FilePolicy:
 @dataclass(frozen=True)
 class ContextCompression:
     """
-    When non-system context exceeds ``Limits.max_context_messages``, older
-    turns are summarized into one compact assistant message instead of being
-    discarded outright (lazy / rolling summary).
+    When context fills up (by token budget or ``Limits.max_context_messages``),
+    older turns are summarized into one compact assistant message instead of
+    being discarded outright (rolling summary).
     """
 
     enabled: bool = True
     # Fraction of the model's token budget at which rolling compression fires.
-    # Only used when ``num_ctx`` was successfully fetched from Ollama at startup;
-    # falls back to ``Limits.max_context_messages`` otherwise.
+    # Used when ``num_ctx`` was fetched from Ollama.
     context_fill_ratio: float = 0.75
     max_summary_lines: int = 8
     max_transcript_chars_per_message: int = 6000
@@ -270,8 +264,11 @@ def default_system_prompt() -> str:
         'when a faster tool will do:\n'
         '- **Known title or path** → read_note directly.\n'
         '- **Keyword or topic search** → search_notes (also matches filenames).\n'
-        '- **Tag-based lookup** → search_by_tag (YAML frontmatter tags).\n'
-        '- **Find what links to a note** → get_backlinks (reads every file — use sparingly).\n'
+        '- **Tag-based lookup** → search_by_tag (matches YAML frontmatter tags and inline `#tags`).\n'
+        '- **Find what links to a note** → get_backlinks (uses the indexed vault catalog).\n'
+        '- **Targeted edit in an existing note** → patch_note (exact find-and-replace).\n'
+        '- **Append, prepend, or full overwrite** → edit_note.\n'
+        '- **Current local time of day** → get_current_time.\n'
         '- **Unknown vault layout** → list_directory to orient, then read_note or search_notes.\n'
         '- **Rename a note in place** → rename_note (updates all [[wikilinks]] automatically).\n'
         '- **Move to another folder** → move_note.\n'
@@ -292,7 +289,8 @@ def default_system_prompt() -> str:
         'list_directory first if you do not yet know the layout.\n'
         '- Folders are not created implicitly: if the target folder does not exist, '
         'call create_folder before create_note or move_note.\n'
-        '- When editing, prefer append mode; only overwrite when a full rewrite is justified.\n'
+        '- When editing a specific passage, prefer patch_note; otherwise prefer append mode '
+        'in edit_note and only overwrite when a full rewrite is justified.\n'
         '- Never delete a note or folder unless the user has explicitly confirmed the action.\n'
         '- After any write operation, briefly summarise what you did and why.\n'
         '- If a tool call fails, diagnose the cause (wrong path, wrong arguments) and '

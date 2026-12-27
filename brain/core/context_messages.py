@@ -24,8 +24,8 @@ def split_messages_pair_aware(
     trimmed = messages[-cap:]
     while trimmed and trimmed[0].get('role') == 'tool':
         trimmed.pop(0)
-    n_kept = len(trimmed)
-    dropped = messages[: len(messages) - n_kept]
+    kept_count = len(trimmed)
+    dropped = messages[: len(messages) - kept_count]
     if dropped:
         logger.debug(
             'Context trimmed: dropped %d oldest messages (cap=%d)',

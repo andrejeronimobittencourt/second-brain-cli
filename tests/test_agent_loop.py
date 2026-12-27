@@ -32,7 +32,7 @@ class TestEffectiveSystemPrompt:
         base = default_system_prompt()
         assert text.startswith(base)
         assert 'Use plugin X for queries.' in text
-        assert 'Current local time:' in text
+        assert 'Current local date:' in text
         assert 'Vault root:' in text
 
     def test_vault_instructions_after_custom_system_prompt(self, ctx):
@@ -329,7 +329,7 @@ class TestRunToolLoop:
         from brain.repl.display_port import RichConsoleDisplayPort
 
         ctx.display = RichConsoleDisplayPort(ctx.console)
-        monkeypatch.setattr(ui_mod, '_panel_outer_width', lambda: 80)
+        monkeypatch.setattr('brain.ui.format._panel_outer_width', lambda: 80)
         set_context(ctx)
         msgs = [
             {'role': 'system', 'content': 'sys'},
@@ -567,7 +567,6 @@ class TestRunToolLoop:
             True,
             stream_answers=True,
             print_mode=False,
-            live_thinking=False,
         )
 
         transcript = str(sink.get_transcript_formatted_text())
@@ -631,8 +630,8 @@ class TestRunToolLoop:
             stream_answers=True,
             print_mode=False,
         )
-        assert len(updates) >= 2
-        assert updates[-1] != updates[0]
+        assert len(updates) >= 1
+        assert 'Summarize Results' not in updates[-1]
         assert 'three relevant notes' in updates[-1]
 
     def test_multi_tool_hop_keeps_one_reasoning_panel(self, vault, monkeypatch):

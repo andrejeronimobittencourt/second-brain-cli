@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from rich.cells import cell_len
-
 from brain.core.context import ApplicationContext
 from brain.core.defaults import APP_DEFAULTS
 from brain.core.sanitize import (
     approximate_latex_display,
     extract_display_thinking,
-    hard_wrap_line,
     normalize_markdown_rulers,
     prewrap_for_terminal,
     sanitize_assistant_text,
@@ -23,6 +20,10 @@ class TestSanitizeAssistantText:
         out = sanitize_assistant_text(raw, ctx)
         assert '\uFE0F' not in out
         assert '🖼 Breakdown' in out
+
+    def test_preserves_currency_prices(self, ctx: ApplicationContext) -> None:
+        raw = 'Costs $5 and $10, or range $20-$30.'
+        assert sanitize_assistant_text(raw, ctx) == raw
 
 
 class TestNormalizeMarkdownRulers:
@@ -48,31 +49,19 @@ class TestApproximateLatexDisplay:
         pairs = APP_DEFAULTS.latex_symbol_pairs
         assert 'α' in approximate_latex_display(r'$\alpha$', pairs)
 
+    def test_equation_replacement(self):
+        pairs = APP_DEFAULTS.latex_symbol_pairs
+        assert approximate_latex_display(r'$x \leq y$', pairs) == 'x ≤ y'
+
     def test_plain_text_unchanged(self):
         pairs = APP_DEFAULTS.latex_symbol_pairs
         text = 'No latex here'
         assert approximate_latex_display(text, pairs) == text
 
-
-class TestHardWrapLine:
-    def test_short_line_unchanged(self):
-        line = 'short'
-        assert hard_wrap_line(line, 80, APP_DEFAULTS) == 'short'
-
-    def test_long_line_wrapped(self):
-        line = 'word ' * 30
-        result = hard_wrap_line(line.strip(), 40, APP_DEFAULTS)
-        assert '\n' in result
-        # Joiner is GFM hard break ``'  \\n'``; split on that to recover wrapped chunks.
-        for chunk in result.split('  \n'):
-            assert cell_len(chunk) <= 40
-
-    def test_emoji_counts_as_two_cells(self):
-        """Leading emoji must not push the first line past the cell budget."""
-        line = '💡 ' + ('word ' * 25)
-        result = hard_wrap_line(line, 40, APP_DEFAULTS)
-        first = result.split('\n')[0]
-        assert cell_len(first) <= 40
+    def test_currency_not_mangled(self):
+        pairs = APP_DEFAULTS.latex_symbol_pairs
+        text = 'The ticket costs $5 and the snack costs $10.'
+        assert approximate_latex_display(text, pairs) == text
 
 
 class TestPrewrapForTerminal:
@@ -136,7 +125,7 @@ Final Output Generation matches the draft.✅"""
 
     def test_single_paragraph_mixed_scaffold_keeps_last_prose_line(self):
         raw = (
-            "1. Analyze the question\n"
+            '1. Analyze the question\n'
             '2. Compute the answer\n'
             'Therefore the result is four.'
         )
@@ -165,3 +154,13 @@ Final Output Generation matches the draft.✅"""
         out = extract_display_thinking(with_tail, streaming=True)
         assert 'Analyze User Input' not in out
         assert 'answer is four' in out
+
+    def test_preserves_plain_bulleted_reasoning(self):
+        raw = (
+            '- The note mentions Tokyo in paragraph two.\n'
+            '- The travel date is next Friday.\n'
+            '- Both facts answer the user question.'
+        )
+        out = extract_display_thinking(raw)
+        assert 'Tokyo' in out
+        assert 'next Friday' in out

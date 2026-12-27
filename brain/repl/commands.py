@@ -4,35 +4,35 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
-from brain.ui import render as ui
 from brain.agent.compression import trim_context
+from brain.core.bootstrap import fetch_model_context_length
 from brain.core.context import get_context
 from brain.core.events import EventHandler
 from brain.repl.context_meter import non_system_message_count, resolve_context_meter
 from brain.repl.display import ReplDisplaySink
 from brain.repl.input import ReplInput, refresh_repl_toolbar
+from brain.ui import render as ui
 from brain.vault.tools import active_vision_model, search_notes
 
-SEARCH_PREFIX = '/search '
-MODEL_PREFIX = '/model '
-VISION_MODEL_PREFIX = '/vision-model '
+SEARCH_COMMAND = '/search'
+MODEL_COMMAND = '/model'
+VISION_MODEL_COMMAND = '/vision-model'
 
 SLASH_EXIT_COMMANDS = frozenset({'/exit', '/quit', '/bye'})
 
 HELP_TEXT = """
 Available slash commands:
-  /help          — show this message
-  /clear         — wipe conversation history and start fresh
-  /history       — show the number of messages currently in context
-  /stats         — context fill, model, and session file path
-  /compact       — force-compress older turns into a summary now
-  /search <term> — quick vault-wide search (bypasses the LLM)
-  /model <name>  — switch Ollama chat model for this session
+  /help                — show this message
+  /clear               — wipe conversation history and start fresh
+  /history             — show the number of messages currently in context
+  /stats               — context fill, model, and session file path
+  /compact             — force-compress older turns into a summary now
+  /search <term>       — quick vault-wide search (bypasses the LLM)
+  /model <name>        — switch Ollama chat model for this session
   /vision-model <name> — switch vision model for read_image this session
-  /exit          — save session and exit (aliases: /quit, /bye)
+  /exit                — save session and exit (aliases: /quit, /bye)
 
 Input (interactive REPL):
   Enter          — send message
@@ -41,8 +41,9 @@ Input (interactive REPL):
   Up / Down      — browse input history
   Ctrl+A / E     — start / end of line; Alt+B / F — word back / forward
   Ctrl+C         — save session and exit
-  Ctrl+D         — save session and exit
+  Ctrl+D         — save session and exit (when input is empty)
   Page Up/Down   — scroll transcript
+  Mouse wheel    — scroll transcript (hold Shift to select text)
   Shift+Up/Down  — scroll transcript one line
   Ctrl+Up/Down   — scroll transcript one line
   Home / End     — top / bottom of transcript
@@ -78,20 +79,19 @@ def format_stats(messages: list[dict[str, Any]]) -> str:
     """Summarize session stats."""
     ctx = get_context()
     count = non_system_message_count(messages)
-    lim = ctx.defaults.limits.max_context_messages
+    message_cap = ctx.defaults.limits.max_context_messages
     used, total = resolve_context_meter(
         last_prompt_tokens=ctx.last_prompt_tokens,
         num_ctx=ctx.num_ctx,
         message_count=count,
-        message_cap=lim,
+        message_cap=message_cap,
     )
 
-    summary: list[str] = []
     if ctx.num_ctx > 0:
         fill_pct = (used / total * 100) if total else 0
         threshold_pct = ctx.defaults.context_compression.context_fill_ratio * 100
         summary = [
-            f'{count} messages in context (cap: {lim})',
+            f'{count} messages in context (cap: {message_cap})',
             (
                 f'last prompt {used:,} / {total:,} tokens '
                 f'({fill_pct:.0f}% — compresses at {threshold_pct:.0f}%)'
@@ -101,7 +101,7 @@ def format_stats(messages: list[dict[str, Any]]) -> str:
         fill_pct = (used / total * 100) if total else 0
         summary = [f'context fill {fill_pct:.0f}% of message cap ({used}/{total})']
     else:
-        summary = [f'{count} messages in context (cap: {lim})']
+        summary = [f'{count} messages in context (cap: {message_cap})']
 
     parts = summary + [
         f'model: {ctx.user.ollama_model}',
@@ -138,6 +138,7 @@ def build_slash_handlers(
         ctx = get_context()
         messages.clear()
         messages.append(system_msg)
+        ctx.last_prompt_tokens = 0
         if ctx.history_path.exists():
             ctx.history_path.unlink()
         sink = ctx.repl_display
@@ -153,11 +154,11 @@ def build_slash_handlers(
         ui.print_info(format_stats(messages))
 
     def _slash_compact() -> None:
-        before = sum(1 for m in messages if m.get('role') != 'system')
+        before = non_system_message_count(messages)
         trimmed = trim_context(messages, force=True, on_event=on_event)
         messages.clear()
         messages.extend(trimmed)
-        after = sum(1 for m in messages if m.get('role') != 'system')
+        after = non_system_message_count(messages)
         ui.print_info(f'Compacted context: {before} → {after} messages.')
         refresh_repl_toolbar()
 
@@ -177,7 +178,8 @@ def seed_repl_display(
     resume: bool,
     messages: list[dict[str, Any]],
 ) -> None:
-    """Append startup banners to the REPL transcript."""
+    """Append startup banners to the full-screen REPL transcript."""
+    _ = repl
     ctx = get_context()
     sink.append_session_rich(
         "[agent.info]Second Brain CLI — Type '/help' for commands and input keys.[/]\n",
@@ -187,14 +189,8 @@ def seed_repl_display(
             '[agent.error]✗  vault_path is not set in your user JSON — defaulting to the '
             'script directory. Set vault_path to your Markdown vault folder.[/]',
         )
-    if repl is not None and not repl.uses_line_editor:
-        reason = repl.fallback_reason or 'unknown'
-        sink.append_session_rich(
-            f'[agent.info]Line editor unavailable ({reason}) — using basic input. '
-            'Install prompt_toolkit for arrow keys and history.[/]\n',
-        )
     if resume:
-        prior_count = sum(1 for m in messages if m.get('role') != 'system')
+        prior_count = non_system_message_count(messages)
         if prior_count:
             sink.append_session_rich(
                 f'[agent.info]Resumed previous session ({prior_count} messages loaded).[/]\n',
@@ -205,38 +201,75 @@ def seed_repl_display(
             )
 
 
+def print_fallback_startup_banners(
+    repl: ReplInput,
+    *,
+    resume: bool,
+    messages: list[dict[str, Any]],
+) -> None:
+    """Display startup warnings and resume status when running basic ``input()`` mode."""
+    ctx = get_context()
+    ui.print_info("Second Brain CLI — Type '/help' for commands.")
+    if ctx.vault_path_defaulted:
+        ui.print_error(
+            'vault_path is not set in your user JSON — defaulting to the '
+            'script directory. Set vault_path to your Markdown vault folder.',
+        )
+    reason = repl.fallback_reason or 'unknown'
+    ui.print_info(
+        f'Line editor unavailable ({reason}) — using basic input. '
+        'Install prompt_toolkit for arrow keys and history.',
+    )
+    if resume:
+        prior_count = non_system_message_count(messages)
+        if prior_count:
+            ui.print_info(f'Resumed previous session ({prior_count} messages loaded).')
+        else:
+            ui.print_info('No saved session found — starting fresh.')
+
+
 def handle_prefixed_command(user_input: str) -> bool:
     """
-    Handle ``/search``, ``/model``, and ``/vision-model`` prefixes.
+    Handle ``/search``, ``/model``, ``/vision-model`` (with or without args)
+    and unknown ``/...`` commands.
 
-    Returns True when the line was consumed as a command.
+    Returns True when the line was consumed as a slash command.
     """
+    stripped = user_input.strip()
+    if not stripped.startswith('/'):
+        return False
+
+    parts = stripped.split(None, 1)
+    command = parts[0].lower()
+    argument = parts[1].strip() if len(parts) > 1 else ''
     ctx = get_context()
 
-    if user_input.startswith(SEARCH_PREFIX):
-        query = user_input[len(SEARCH_PREFIX):].strip()
-        if query:
-            ui.print_info(str(search_notes(query)))
+    if command == SEARCH_COMMAND:
+        if argument:
+            ui.print_info(str(search_notes(argument)))
         else:
-            ui.print_error(f'Usage: {SEARCH_PREFIX}<term>')
+            ui.print_error(f'Usage: {SEARCH_COMMAND} <term>')
         return True
 
-    if user_input.startswith(MODEL_PREFIX):
-        model_name = user_input[len(MODEL_PREFIX):].strip()
-        if model_name:
-            ctx.user = replace(ctx.user, ollama_model=model_name)
-            ui.print_info(f'Chat model switched to {model_name}.')
+    if command == MODEL_COMMAND:
+        if argument:
+            ctx.user = replace(ctx.user, ollama_model=argument)
+            ctx.num_ctx = fetch_model_context_length(ctx.ollama_client, argument)
+            ctx.last_prompt_tokens = 0
+            ui.print_info(f'Chat model switched to {argument}.')
+            refresh_repl_toolbar()
         else:
-            ui.print_error(f'Usage: {MODEL_PREFIX}<model-name>')
+            ui.print_error(f'Usage: {MODEL_COMMAND} <model-name>')
         return True
 
-    if user_input.startswith(VISION_MODEL_PREFIX):
-        vision_name = user_input[len(VISION_MODEL_PREFIX):].strip()
-        if vision_name:
-            ctx.vision_model_override = vision_name
-            ui.print_info(f'Vision model switched to {vision_name}.')
+    if command == VISION_MODEL_COMMAND:
+        if argument:
+            ctx.vision_model_override = argument
+            ui.print_info(f'Vision model switched to {argument}.')
+            refresh_repl_toolbar()
         else:
-            ui.print_error(f'Usage: {VISION_MODEL_PREFIX}<model-name>')
+            ui.print_error(f'Usage: {VISION_MODEL_COMMAND} <model-name>')
         return True
 
-    return False
+    ui.print_error(f"Unknown command '{command}'. Type /help for available commands.")
+    return True

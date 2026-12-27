@@ -5,11 +5,10 @@ from __future__ import annotations
 import re
 from typing import Final
 
-# Patterns seen from Ollama / llama.cpp deployments (Ollama-only error strings).
+# Patterns seen from Ollama / llama.cpp deployments (error strings only).
 _OLLAMA_OVERFLOW_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r'prompt too long', re.IGNORECASE),
     re.compile(r'exceeds the available context size', re.IGNORECASE),
-    re.compile(r'context length exceeded', re.IGNORECASE),
     re.compile(r'too many tokens', re.IGNORECASE),
     re.compile(r'token limit exceeded', re.IGNORECASE),
     re.compile(r'context[_ ]length[_ ]exceeded', re.IGNORECASE),
@@ -20,7 +19,7 @@ def is_context_overflow_message(text: str) -> bool:
     """Return True when *text* looks like an Ollama context-window error."""
     if not text:
         return False
-    return any(p.search(text) for p in _OLLAMA_OVERFLOW_PATTERNS)
+    return any(pattern.search(text) for pattern in _OLLAMA_OVERFLOW_PATTERNS)
 
 
 def is_token_budget_exceeded(
@@ -66,13 +65,12 @@ def is_context_overflow(
     """
     Decide whether the last LLM interaction hit a context limit.
 
-    Checks, in order: exception text, assistant error text, token fill,
-    silent overflow heuristic.
+    Checks, in order: exception text, explicit error ``message_text``,
+    token fill, and the silent-overflow heuristic for empty replies.
     """
-    if error is not None:
-        if is_context_overflow_message(str(error)):
-            return True
-    if is_context_overflow_message(message_text):
+    if error is not None and is_context_overflow_message(str(error)):
+        return True
+    if message_text and is_context_overflow_message(message_text):
         return True
     if is_token_budget_exceeded(prompt_tokens, num_ctx, fill_ratio=1.0):
         return True

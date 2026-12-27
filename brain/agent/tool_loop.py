@@ -6,7 +6,6 @@ import json
 import logging
 from typing import Any
 
-from brain.ui import render as ui
 from brain.agent.compression import trim_context
 from brain.agent.ollama_chat import (
     agent_chat,
@@ -18,17 +17,18 @@ from brain.agent.ollama_chat import (
 from brain.core.context import get_context
 from brain.core.events import EventHandler, emit_agent_event
 from brain.core.messages import msg_to_dict, parse_tool_arguments
-from brain.core.overflow import is_context_overflow
+from brain.core.overflow import is_context_overflow, is_silent_overflow
 from brain.core.sanitize import sanitize_assistant_text
 from brain.core.tool_validate import validate_tool_call
+from brain.ui import render as ui
 from brain.vault.tools import TOOL_MAP, ToolResult
 
 logger = logging.getLogger(__name__)
 
 
-def _coerce_single_tool_call(tc: Any) -> dict[str, Any]:
+def _coerce_single_tool_call(tool_call: Any) -> dict[str, Any]:
     """Normalise one raw tool call (dict or SDK object) into a plain dict."""
-    raw = tc if isinstance(tc, dict) else msg_to_dict(tc)
+    raw = tool_call if isinstance(tool_call, dict) else msg_to_dict(tool_call)
     fn = raw.get('function') or {}
     name = fn.get('name', '')
     raw_args = fn.get('arguments', {})
@@ -83,17 +83,9 @@ def run_tool_loop(
                 think,
                 stream_answers=stream_answers,
                 print_mode=print_mode,
-                live_thinking=False,
             )
         except Exception as exc:
-            if (
-                not overflow_attempted
-                and is_context_overflow(
-                    error=exc,
-                    prompt_tokens=ctx.last_prompt_tokens,
-                    num_ctx=ctx.num_ctx,
-                )
-            ):
+            if not overflow_attempted and is_context_overflow(error=exc):
                 overflow_attempted = True
                 ui.print_info(ctx.defaults.ui.cli_overflow_retry_message)
                 trimmed = trim_context(messages, force=True, on_event=on_event)
@@ -106,13 +98,17 @@ def run_tool_loop(
         raw_msg = response.get('message') or response
         message = msg_to_dict(raw_msg)
         assistant_text = str(message.get('content') or '')
+        tool_calls = _normalize_tool_calls(message.get('tool_calls'))
+
+        # Only treat an empty non-tool reply at near-full prompt as silent overflow.
+        # Never match overflow regexes against normal assistant prose.
         if (
-            not overflow_attempted
-            and is_context_overflow(
-                message_text=assistant_text,
-                prompt_tokens=ctx.last_prompt_tokens,
-                num_ctx=ctx.num_ctx,
-                assistant_content=assistant_text,
+            not tool_calls
+            and not overflow_attempted
+            and is_silent_overflow(
+                ctx.last_prompt_tokens,
+                ctx.num_ctx,
+                assistant_text,
             )
         ):
             overflow_attempted = True
@@ -127,7 +123,6 @@ def run_tool_loop(
         if message.get('thinking'):
             message['thinking'] = sanitize_assistant_text(message['thinking'], ctx)
 
-        tool_calls = _normalize_tool_calls(message.get('tool_calls'))
         message['tool_calls'] = tool_calls if tool_calls else None
         messages.append(message)
 
@@ -171,9 +166,12 @@ def run_tool_loop(
             logger.debug('Tool call: %s(%s)', func_name, args)
 
             if func_name not in TOOL_MAP:
-                result = f"System Error: Unknown tool '{func_name}'."
+                result: ToolResult | str = ToolResult(
+                    False,
+                    f"System Error: Unknown tool '{func_name}'.",
+                )
             else:
-                validation_err = validate_tool_call(func_name, args)
+                validation_err = validate_tool_call(func_name, args, tool_map=TOOL_MAP)
                 if validation_err:
                     result = ToolResult(False, validation_err)
                 else:
@@ -181,7 +179,7 @@ def run_tool_loop(
                         result = TOOL_MAP[func_name](**args)
                     except Exception as exc:
                         logger.warning('Tool %s raised: %s', func_name, exc)
-                        result = f'Error executing {func_name}: {exc}'
+                        result = ToolResult(False, f'Error executing {func_name}: {exc}')
 
             result_text = truncate_tool_result(str(result))
             logger.debug('Tool result: %.200s', result_text)
@@ -190,8 +188,11 @@ def run_tool_loop(
                 'content': result_text,
                 'name': func_name,
             })
-            emit_agent_event(on_event, 'tool_end', name=func_name, success=(
-                result.success if isinstance(result, ToolResult) else True
-            ))
+            emit_agent_event(
+                on_event,
+                'tool_end',
+                name=func_name,
+                success=result.success if isinstance(result, ToolResult) else True,
+            )
 
     return messages

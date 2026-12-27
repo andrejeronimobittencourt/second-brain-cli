@@ -9,7 +9,7 @@ from brain.core.system_prompt import build_system_prompt
 
 
 def effective_system_prompt() -> str:
-    """Build the system message for Ollama (layered prompt + runtime footer)."""
+    """Build the system message for Ollama (layered prompt + daily runtime footer)."""
     ctx = get_context()
     base = build_system_prompt(user=ctx.user, vault_path=ctx.vault_path)
     if not ctx.print_mode:
@@ -48,8 +48,10 @@ def empty_answer_fallback() -> str:
 
 
 def refresh_system_message(messages: list[dict[str, Any]]) -> None:
-    """Update the system message with a fresh runtime footer."""
+    """Update the system message only when its content actually changed."""
+    desired = effective_system_prompt()
     if messages and messages[0].get('role') == 'system':
-        messages[0]['content'] = effective_system_prompt()
+        if messages[0].get('content') != desired:
+            messages[0]['content'] = desired
     else:
-        messages.insert(0, {'role': 'system', 'content': effective_system_prompt()})
+        messages.insert(0, {'role': 'system', 'content': desired})

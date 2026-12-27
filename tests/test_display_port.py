@@ -40,7 +40,7 @@ def test_repl_port_commits_thinking(ctx):
 def test_rich_console_streams_answer(ctx, monkeypatch):
     from brain.ui import render as ui_mod
 
-    monkeypatch.setattr(ui_mod, '_panel_outer_width', lambda: 80)
+    monkeypatch.setattr('brain.ui.format._panel_outer_width', lambda: 80)
     console = Console(file=StringIO(), width=120)
     port = RichConsoleDisplayPort(console)
     set_display_port(port)

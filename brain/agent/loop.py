@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from brain.ui import render as ui
 from brain.agent.compression import (
     load_agent_history,
     save_agent_history,
@@ -25,10 +24,12 @@ from brain.repl.commands import (
     build_slash_handlers,
     final_assistant_text,
     handle_prefixed_command,
+    print_fallback_startup_banners,
     seed_repl_display,
 )
-from brain.repl.input import ReplExit, ReplStatus, create_repl_input, refresh_repl_toolbar
 from brain.repl.display_port import NullDisplayPort, set_display_port
+from brain.repl.input import ReplExit, ReplStatus, create_repl_input, refresh_repl_toolbar
+from brain.ui import render as ui
 from brain.vault.tools import active_vision_model
 
 __all__ = ['run_agent']
@@ -63,8 +64,6 @@ def run_agent(
 
     vault = ctx.vault_path.resolve()
     repl = create_repl_input(vault) if not print_mode else None
-    if repl is not None:
-        ctx.repl_line_editor = repl.uses_line_editor
 
     def _repl_status() -> ReplStatus:
         return ReplStatus(
@@ -91,8 +90,8 @@ def run_agent(
     )
 
     def _run_user_turn(user_input: str) -> None:
-        # Input lock (``repl_awaiting_final_answer``) stays until this function
-        # returns — covering tool rounds, compression, and answer streaming.
+        # Input lock stays until this function returns — covering tool rounds,
+        # compression, and answer streaming.
         refresh_system_message(messages)
         prompt = (
             wrap_print_mode_user_message(user_input)
@@ -130,15 +129,15 @@ def run_agent(
 
     assert repl is not None
 
-    def _exit_on_interrupt() -> None:
+    def _exit_and_save() -> None:
         save_agent_history(messages)
 
     def _process_repl_line(user_input: str) -> None:
-        if user_input.lower() in SLASH_EXIT_COMMANDS:
-            save_agent_history(messages)
+        lowered = user_input.lower()
+        if lowered in SLASH_EXIT_COMMANDS:
             raise ReplExit
 
-        handler = slash_handlers.get(user_input)
+        handler = slash_handlers.get(lowered)
         if handler is not None:
             handler()
             return
@@ -153,10 +152,13 @@ def run_agent(
                 ui.cancel_answer_stream()
             raise
 
+    if not repl.uses_line_editor:
+        print_fallback_startup_banners(repl, resume=resume, messages=messages)
+
     repl.run(
         status_fn=_repl_status,
         process_line=lambda line: _process_repl_line(line.strip()),
-        on_exit=_exit_on_interrupt,
+        on_exit=_exit_and_save,
         seed_display=lambda sink: seed_repl_display(
             sink,
             repl=repl,

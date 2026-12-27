@@ -20,23 +20,31 @@ class TestSessionPaths:
     def test_sanitize_session_name(self):
         assert sanitize_session_name('my session!') == 'my_session_'
 
+    def test_sanitize_session_name_does_not_truncate(self):
+        long_name = 'session_' + ('a' * 100)
+        assert sanitize_session_name(long_name) == long_name
+
 
 class TestSessionPersistence:
-    def test_save_and_load(self, vault: Path):
+    def test_save_and_load_unlimited(self, vault: Path):
         path = vault / 'test_session.json'
-        msgs = [
-            {'role': 'user', 'content': 'hello'},
-            {'role': 'assistant', 'content': 'hi'},
-        ]
-        save_history(path, msgs, max_messages=100, truncate_fn=truncate_messages_pair_aware)
-        loaded = load_history(path, max_messages=100, truncate_fn=truncate_messages_pair_aware)
+        msgs = [{'role': 'user', 'content': f'msg {i}'} for i in range(250)]
+        save_history(path, msgs)
+        loaded = load_history(path)
         assert loaded == msgs
+
+    def test_save_and_load_with_optional_limit(self, vault: Path):
+        path = vault / 'limited_session.json'
+        msgs = [{'role': 'user', 'content': f'msg {i}'} for i in range(10)]
+        save_history(path, msgs, max_messages=4, truncate_fn=truncate_messages_pair_aware)
+        loaded = load_history(path, max_messages=4, truncate_fn=truncate_messages_pair_aware)
+        assert len(loaded) == 4
 
     def test_atomic_save_valid_json(self, vault: Path):
         path = vault / 'atomic_session.json'
         msgs = [{'role': 'user', 'content': 'test'}]
-        save_history(path, msgs, max_messages=100, truncate_fn=truncate_messages_pair_aware)
+        save_history(path, msgs)
         assert path.is_file()
-        assert not path.with_suffix(path.suffix + '.tmp').exists()
+        assert not list(vault.glob('*.tmp'))
         raw = path.read_text(encoding='utf-8')
         assert raw.strip().startswith('[')

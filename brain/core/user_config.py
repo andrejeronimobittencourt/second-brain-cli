@@ -28,14 +28,16 @@ class UserConfig:
     log_file: str = ''
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> UserConfig:
+    def from_dict(cls, config_dict: dict[str, Any]) -> UserConfig:
         """Build from a JSON object, ignoring unknown keys and ``_`` comments."""
-        allowed = {f.name for f in fields(cls)}
+        allowed = {field_info.name for field_info in fields(cls)}
         kwargs: dict[str, Any] = {}
-        for key, val in data.items():
+        for key, value in config_dict.items():
             if key.startswith('_') or key not in allowed:
                 continue
-            kwargs[key] = val
+            if not isinstance(value, str):
+                raise ValueError(f'User config key {key!r} must be a string.')
+            kwargs[key] = value
         return cls(**kwargs)
 
     def merged_with_cli(
@@ -43,7 +45,7 @@ class UserConfig:
         *,
         host: str | None = None,
         model: str | None = None,
-    ) -> 'UserConfig':
+    ) -> UserConfig:
         """Return a copy with non-empty CLI overrides applied (one-shot)."""
         overrides: dict[str, Any] = {}
         if host and host.strip():

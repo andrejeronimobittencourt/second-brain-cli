@@ -26,8 +26,8 @@ def truncate_for_model(
 
     kept: list[str] = []
     used_bytes = 0
-    for i, line in enumerate(lines):
-        if i >= max_lines:
+    for line_index, line in enumerate(lines):
+        if line_index >= max_lines:
             break
         line_bytes = len(line.encode('utf-8'))
         if used_bytes + line_bytes > max_bytes:
