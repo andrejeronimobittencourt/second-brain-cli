@@ -27,6 +27,7 @@ from brain.vault.frontmatter import (
 from brain.vault.notes import iter_vault_notes
 from brain.vault.paths import (
     assert_in_vault,
+    is_hidden_vault_path,
     reject_parent_segments,
     resolve_in_vault,
     vault_root,
@@ -356,9 +357,38 @@ def delete_folder(relative_path: str, confirm: bool = False) -> ToolResult:
         return ToolResult(False, f'Could not delete folder. {exc}')
 
 
+def _resolve_readable_text_fallback(note_ref: str) -> tuple[Optional[Path], Optional[ToolResult]]:
+    """
+    Fall back to reading an existing non-hidden plain-text file inside the vault
+    (e.g. ``.json``, ``.txt``, ``.canvas``, ``.toml``) when ``read_note`` is
+    called on a non-``.md`` file shown by ``list_directory``.
+    """
+    raw = note_ref.strip().replace('\\', '/').lstrip('/')
+    if not raw or reject_parent_segments(raw):
+        return None, None
+    candidate = resolve_in_vault(raw)
+    if candidate is None or not candidate.is_file():
+        return None, None
+    rel = candidate.relative_to(_vault())
+    if is_hidden_vault_path(rel):
+        return None, ToolResult(False, f"Access denied: '{note_ref}' is a hidden file.")
+    if candidate.suffix.lower() in _image_suffixes():
+        return None, ToolResult(
+            False,
+            f"'{note_ref}' is an image file. Use read_image(relative_path='{rel.as_posix()}') instead.",
+        )
+    try:
+        sample = candidate.read_bytes()[:8192]
+    except OSError as exc:
+        return None, ToolResult(False, f'Could not read file. {exc}')
+    if b'\x00' in sample:
+        return None, ToolResult(False, f"'{note_ref}' is a binary file and cannot be read as text.")
+    return candidate, None
+
+
 def read_note(note_title: str, start_line: int = 1, max_lines: int = 0) -> ToolResult:
     """
-    Reads a note by bare title or vault-relative path (as shown by list_directory).
+    Reads a note (or plain-text vault file) by bare title or vault-relative path.
 
     Use ``start_line`` (1-based) and ``max_lines`` to read a window of a long note;
     ``max_lines=0`` returns the entire file. The result appends an outgoing-links
@@ -366,7 +396,13 @@ def read_note(note_title: str, start_line: int = 1, max_lines: int = 0) -> ToolR
     """
     path, err = _resolve_note_or_error(note_title)
     if err is not None or path is None:
-        return err or ToolResult(False, f"Note '{note_title}' not found.")
+        fallback_path, fallback_err = _resolve_readable_text_fallback(note_title)
+        if fallback_err is not None:
+            return fallback_err
+        if fallback_path is not None:
+            path = fallback_path
+        else:
+            return err or ToolResult(False, f"Note '{note_title}' not found.")
     try:
         content = _read_vault_text(path)
         links = _extract_wikilinks(content)

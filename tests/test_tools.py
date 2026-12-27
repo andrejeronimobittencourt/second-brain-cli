@@ -65,6 +65,17 @@ class TestReadNote:
         msg = _err(read_note('Tiny', start_line=99, max_lines=5))
         assert 'exceeds note length' in msg
 
+    def test_read_plain_text_non_markdown_file(self, ctx, vault):
+        (vault / 'config.json').write_text('{"key": "value"}\n', encoding='utf-8')
+        msg = _ok(read_note('config.json'))
+        assert '"key": "value"' in msg
+
+    def test_read_note_blocks_binary_and_hidden_files(self, ctx, vault):
+        (vault / 'blob.bin').write_bytes(b'\x89PNG\r\n\x1a\n\x00\x00')
+        assert 'binary' in _err(read_note('blob.bin'))
+        (vault / '.secret').write_text('top-secret', encoding='utf-8')
+        assert 'hidden' in _err(read_note('.secret'))
+
 
 class TestCreateNote:
     def test_create_and_read(self, ctx, vault):
