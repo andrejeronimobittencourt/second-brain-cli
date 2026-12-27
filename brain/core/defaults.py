@@ -119,7 +119,6 @@ class VisionPrompts:
 @dataclass(frozen=True)
 class ModelStyle:
     channel_leak_regex: str = r'<\|?channel[^>]*>(?:thought\b\s*)?|<channel\|>'
-    default_runtime_num_ctx: int = 16_384
     empty_answer_print_message: str = 'The model returned no answer text.'
     empty_answer_repl_message: str = (
         'The model returned no answer text. Try again, or use /clear to reset.'

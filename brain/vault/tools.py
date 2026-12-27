@@ -378,11 +378,15 @@ def _resolve_readable_text_fallback(note_ref: str) -> tuple[Optional[Path], Opti
             f"'{note_ref}' is an image file. Use read_image(relative_path='{rel.as_posix()}') instead.",
         )
     try:
-        sample = candidate.read_bytes()[:8192]
+        with candidate.open('rb') as handle:
+            for chunk in iter(lambda: handle.read(65536), b''):
+                if b'\x00' in chunk:
+                    return None, ToolResult(
+                        False,
+                        f"'{note_ref}' is a binary file and cannot be read as text.",
+                    )
     except OSError as exc:
         return None, ToolResult(False, f'Could not read file. {exc}')
-    if b'\x00' in sample:
-        return None, ToolResult(False, f"'{note_ref}' is a binary file and cannot be read as text.")
     return candidate, None
 
 

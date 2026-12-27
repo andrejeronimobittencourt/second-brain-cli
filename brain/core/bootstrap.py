@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -14,7 +15,7 @@ from urllib.parse import urlparse
 from ollama import Client
 
 from brain.core.context import ApplicationContext, set_context
-from brain.core.defaults import APP_DEFAULTS
+from brain.core.defaults import APP_DEFAULTS, AppDefaults
 from brain.core.logging_setup import configure_logging
 from brain.core.session import resolve_history_path
 from brain.core.user_config import UserConfig, load_user_config_file
@@ -29,22 +30,54 @@ except ImportError:
     RICH_AVAILABLE = False
 
 
+def _ps_runtime_context_length(client: Any, model: str) -> int:
+    """Inspect Ollama ``/api/ps`` for the active context length of a loaded model."""
+    ps_fn = getattr(client, 'ps', None)
+    if not callable(ps_fn):
+        return 0
+    try:
+        running = ps_fn()
+    except Exception:
+        return 0
+    entries = running.get('models') if isinstance(running, dict) else getattr(running, 'models', None)
+    if not entries:
+        return 0
+    target_short = model.split(':')[0]
+    for entry in entries:
+        if isinstance(entry, dict):
+            name = entry.get('model') or entry.get('name') or ''
+            ctx_len = entry.get('context_length')
+        else:
+            name = getattr(entry, 'model', None) or getattr(entry, 'name', None) or ''
+            ctx_len = getattr(entry, 'context_length', None)
+        if name == model or (isinstance(name, str) and name.split(':')[0] == target_short):
+            if ctx_len is not None:
+                try:
+                    value = int(ctx_len)
+                    if value > 0:
+                        return value
+                except (TypeError, ValueError):
+                    pass
+    return 0
+
+
 def fetch_model_context_length(
     client: Any,
     model: str,
     *,
     configured_num_ctx: int = 0,
-    default_runtime_cap: int = 0,
 ) -> int:
     """
     Return the effective runtime context-window size for *model*.
 
-    Precedence:
-    1. Explicit ``configured_num_ctx`` from user JSON.
+    Checks in order:
+    1. Explicit ``configured_num_ctx`` (from user JSON, ``--num-ctx``, or ``/num-ctx``).
     2. Explicit ``num_ctx`` in the model's Modelfile ``parameters``.
-    3. Architecture ``*.context_length`` from ``model_info``, capped to
-       ``default_runtime_cap`` when set so we pass an explicit, VRAM-safe
-       ``options.num_ctx`` instead of letting Ollama silently default to 4096.
+    3. Active ``context_length`` reported by Ollama ``/api/ps`` if loaded.
+    4. ``OLLAMA_CONTEXT_LENGTH`` environment variable.
+
+    Returns ``0`` when the runtime allocation is unknown (never substitutes the
+    architecture max from ``model_info``, which may far exceed Ollama's default).
     """
     if configured_num_ctx > 0:
         return configured_num_ctx
@@ -52,35 +85,59 @@ def fetch_model_context_length(
     try:
         info = client.show(model)
     except Exception:
-        return default_runtime_cap if default_runtime_cap > 0 else 0
+        info = None
 
-    params = info.get('parameters') if isinstance(info, dict) else getattr(info, 'parameters', None)
-    if isinstance(params, str):
-        match = re.search(r'(?m)^\s*num_ctx\s+(\d+)', params)
-        if match:
-            return int(match.group(1))
-    elif isinstance(params, dict):
-        raw_value = params.get('num_ctx')
-        if raw_value is not None:
-            try:
-                return int(raw_value)
-            except (TypeError, ValueError):
-                pass
+    if info is not None:
+        params = info.get('parameters') if isinstance(info, dict) else getattr(info, 'parameters', None)
+        if isinstance(params, str):
+            match = re.search(r'(?m)^\s*num_ctx\s+(\d+)', params)
+            if match:
+                return int(match.group(1))
+        elif isinstance(params, dict):
+            raw_value = params.get('num_ctx')
+            if raw_value is not None:
+                try:
+                    return int(raw_value)
+                except (TypeError, ValueError):
+                    pass
 
-    model_info = info.get('model_info') if isinstance(info, dict) else getattr(info, 'model_info', None)
-    if isinstance(model_info, dict):
-        for key, value in model_info.items():
-            if key == 'context_length' or key.endswith('.context_length'):
-                if value is not None:
-                    try:
-                        arch_ctx = int(value)
-                        if default_runtime_cap > 0:
-                            return min(arch_ctx, default_runtime_cap)
-                        return arch_ctx
-                    except (TypeError, ValueError):
-                        continue
+    ps_ctx = _ps_runtime_context_length(client, model)
+    if ps_ctx > 0:
+        return ps_ctx
 
-    return default_runtime_cap if default_runtime_cap > 0 else 0
+    env_ctx = os.environ.get('OLLAMA_CONTEXT_LENGTH', '').strip()
+    if env_ctx.isdigit() and int(env_ctx) > 0:
+        return int(env_ctx)
+
+    return 0
+
+
+def apply_user_overrides_to_defaults(defaults: AppDefaults, user: UserConfig) -> AppDefaults:
+    """Return a copy of *defaults* with any non-zero tuning overrides from *user*."""
+    limit_updates: dict[str, Any] = {}
+    if user.max_context_messages > 0:
+        limit_updates['max_context_messages'] = user.max_context_messages
+    if user.max_tool_rounds > 0:
+        limit_updates['max_tool_rounds'] = user.max_tool_rounds
+    if user.max_tool_result_bytes > 0:
+        limit_updates['max_tool_result_bytes'] = user.max_tool_result_bytes
+    if user.max_tool_result_lines > 0:
+        limit_updates['max_tool_result_lines'] = user.max_tool_result_lines
+    if user.vision_timeout_seconds > 0:
+        limit_updates['vision_timeout_seconds'] = user.vision_timeout_seconds
+
+    updates: dict[str, Any] = {}
+    if limit_updates:
+        updates['limits'] = replace(defaults.limits, **limit_updates)
+    if user.context_fill_ratio > 0.0:
+        updates['context_compression'] = replace(
+            defaults.context_compression,
+            context_fill_ratio=user.context_fill_ratio,
+        )
+    if user.stream_answers is not None:
+        updates['repl'] = replace(defaults.repl, stream_answers=user.stream_answers)
+
+    return replace(defaults, **updates) if updates else defaults
 
 
 def _extract_local_model_names(model_list: Any) -> set[str]:
@@ -148,6 +205,7 @@ def bootstrap(
     *,
     cli_host: str = '',
     cli_model: str = '',
+    cli_num_ctx: int | None = None,
     session_name: str = '',
 ) -> ApplicationContext:
     """
@@ -159,10 +217,11 @@ def bootstrap(
     user = user.merged_with_cli(
         host=cli_host or None,
         model=cli_model or None,
+        num_ctx=cli_num_ctx,
     )
     configure_logging(user.log_level, user.log_file)
 
-    defaults = APP_DEFAULTS
+    defaults = apply_user_overrides_to_defaults(APP_DEFAULTS, user)
     vault_str = user.vault_path.strip()
     vault_path_defaulted = not vault_str
     vault_path = Path(vault_str).expanduser().resolve() if vault_str else script_dir.resolve()
@@ -195,11 +254,11 @@ def bootstrap(
         )
         sys.exit(1)
 
+    explicit_num_ctx = user.ollama_num_ctx > 0
     num_ctx = fetch_model_context_length(
         client,
         user.ollama_model,
         configured_num_ctx=user.ollama_num_ctx,
-        default_runtime_cap=defaults.model.default_runtime_num_ctx,
     )
     channel_leak = re.compile(defaults.model.channel_leak_regex, re.IGNORECASE)
 
@@ -213,6 +272,8 @@ def bootstrap(
         channel_leak=channel_leak,
         vault_path_defaulted=vault_path_defaulted,
         num_ctx=num_ctx,
+        explicit_num_ctx=explicit_num_ctx,
+        stream_answers=defaults.repl.stream_answers,
         display=PlainTtyDisplayPort(),
     )
     _init_console(ctx)

@@ -178,7 +178,7 @@ def summarize_dropped_turns(dropped: list[dict[str, Any]]) -> str | None:
         ],
         'stream': False,
     }
-    if ctx.num_ctx > 0:
+    if ctx.explicit_num_ctx and ctx.num_ctx > 0:
         chat_kwargs['options'] = {'num_ctx': ctx.num_ctx}
     response = retry_call(
         lambda: ctx.ollama_client.chat(**chat_kwargs),

@@ -71,6 +71,16 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        '--num-ctx',
+        type=int,
+        default=None,
+        metavar='TOKENS',
+        help=(
+            'Explicit Ollama context window size for this run (0 = Ollama server/Modelfile '
+            'default; else user JSON ollama_num_ctx).'
+        ),
+    )
+    parser.add_argument(
         '--session',
         default='',
         metavar='NAME',
@@ -102,11 +112,16 @@ def main() -> None:
         print(f'Config file not found: {cfg_arg}', file=sys.stderr)
         sys.exit(1)
 
+    if cli.num_ctx is not None and cli.num_ctx < 0:
+        print('--num-ctx must be >= 0.', file=sys.stderr)
+        sys.exit(1)
+
     ctx = bootstrap(
         cfg_arg,
         SCRIPT_DIR,
         cli_host=cli.host.strip(),
         cli_model=cli.model.strip(),
+        cli_num_ctx=cli.num_ctx,
         session_name=cli.session.strip(),
     )
 

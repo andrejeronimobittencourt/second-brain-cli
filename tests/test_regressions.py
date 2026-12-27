@@ -98,8 +98,8 @@ def test_model_command_updates_num_ctx_and_resets_tokens(ctx, monkeypatch):
     monkeypatch.setattr('brain.ui.render.print_info', lambda _msg: None)
     client = MagicMock()
     client.show.return_value = SimpleNamespace(
-        parameters='',
-        model_info={'qwen2.context_length': 16384},
+        parameters='num_ctx 16384\n',
+        model_info={},
     )
     ctx.ollama_client = client
     ctx.last_prompt_tokens = 2000
@@ -108,6 +108,32 @@ def test_model_command_updates_num_ctx_and_resets_tokens(ctx, monkeypatch):
     assert ctx.user.ollama_model == 'qwen2.5:latest'
     assert ctx.num_ctx == 16384
     assert ctx.last_prompt_tokens == 0
+
+
+def test_live_slash_commands_adjust_num_ctx_stream_and_think(ctx, monkeypatch):
+    monkeypatch.setattr('brain.ui.render.print_info', lambda _msg: None)
+    client = MagicMock()
+    client.show.return_value = SimpleNamespace(parameters='', model_info={})
+    client.ps.return_value = SimpleNamespace(models=[])
+    ctx.ollama_client = client
+    set_context(ctx)
+
+    assert handle_prefixed_command('/num-ctx 32768') is True
+    assert ctx.num_ctx == 32768
+    assert ctx.explicit_num_ctx is True
+
+    assert handle_prefixed_command('/num-ctx auto') is True
+    assert ctx.explicit_num_ctx is False
+
+    assert handle_prefixed_command('/stream off') is True
+    assert ctx.stream_answers is False
+    assert handle_prefixed_command('/stream') is True
+    assert ctx.stream_answers is True
+
+    assert handle_prefixed_command('/think on') is True
+    assert ctx.think_enabled is True
+    assert handle_prefixed_command('/think off') is True
+    assert ctx.think_enabled is False
 
 
 def test_clear_resets_last_prompt_tokens(ctx, monkeypatch):
@@ -252,6 +278,15 @@ def test_outgoing_messages_strip_thinking_and_pass_num_ctx(ctx):
     client.queue_response({'message': {'role': 'assistant', 'content': 'Hi'}})
     ctx.ollama_client = client
     ctx.num_ctx = 16384
+    ctx.explicit_num_ctx = True
     set_context(ctx)
     agent_chat([{'role': 'user', 'content': 'hi'}], False)
     assert client.chat.call_args.kwargs['options'] == {'num_ctx': 16384}
+
+    client2 = MockOllamaClient()
+    client2.queue_response({'message': {'role': 'assistant', 'content': 'Hi'}})
+    ctx.ollama_client = client2
+    ctx.explicit_num_ctx = False
+    set_context(ctx)
+    agent_chat([{'role': 'user', 'content': 'hi'}], False)
+    assert 'options' not in client2.chat.call_args.kwargs

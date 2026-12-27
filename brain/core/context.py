@@ -34,10 +34,15 @@ class ApplicationContext:
     console: Console | None = None
     vision_model_override: str = ''
     vault_path_defaulted: bool = False
-    # Context-window size fetched from Ollama at startup (0 = unknown / not fetched).
+    # Effective runtime context-window size (0 = unknown / Ollama server default).
     num_ctx: int = 0
+    # True when num_ctx was explicitly set by user config / --num-ctx / /num-ctx
+    # and should be forwarded to Ollama via options.num_ctx.
+    explicit_num_ctx: bool = False
     # prompt_eval_count from the most recent Ollama response; used to gauge token fill.
     last_prompt_tokens: int = 0
+    # True when reasoning display (--think / /think on) is enabled.
+    think_enabled: bool = False
     # True when the last final assistant reply was streamed live to the terminal.
     last_answer_streamed_to_tty: bool = False
     # True when reasoning was streamed live to the REPL transcript.

@@ -19,20 +19,26 @@ from brain.vault.tools import active_vision_model, search_notes
 SEARCH_COMMAND = '/search'
 MODEL_COMMAND = '/model'
 VISION_MODEL_COMMAND = '/vision-model'
+NUM_CTX_COMMAND = '/num-ctx'
+STREAM_COMMAND = '/stream'
+THINK_COMMAND = '/think'
 
 SLASH_EXIT_COMMANDS = frozenset({'/exit', '/quit', '/bye'})
 
 HELP_TEXT = """
 Available slash commands:
-  /help                — show this message
-  /clear               — wipe conversation history and start fresh
-  /history             — show the number of messages currently in context
-  /stats               — context fill, model, and session file path
-  /compact             — force-compress older turns into a summary now
-  /search <term>       — quick vault-wide search (bypasses the LLM)
-  /model <name>        — switch Ollama chat model for this session
-  /vision-model <name> — switch vision model for read_image this session
-  /exit                — save session and exit (aliases: /quit, /bye)
+  /help                   — show this message
+  /clear                  — wipe conversation history and start fresh
+  /history                — show the number of messages currently in context
+  /stats                  — context fill, model, settings, and session file path
+  /compact                — force-compress older turns into a summary now
+  /search <term>          — quick vault-wide search (bypasses the LLM)
+  /model <name>           — switch Ollama chat model for this session
+  /vision-model <name>    — switch vision model for read_image this session
+  /num-ctx <tokens|auto>  — set Ollama context window size (or 'auto' for server default)
+  /stream [on|off]        — toggle or set live answer streaming
+  /think [on|off]         — toggle or set reasoning display
+  /exit                   — save session and exit (aliases: /quit, /bye)
 
 Input (interactive REPL):
   Enter          — send message
@@ -51,8 +57,8 @@ Input (interactive REPL):
 With --think: Reasoning panel before the final answer (not tool-planning steps).
 
 CLI: --config <file>  (or env SECOND_BRAIN_USER_CONFIG), --think, --resume,
-     --stream / --no-stream, --vision-model, --host, --model, --session <name>,
-     --print "prompt".
+     --stream / --no-stream, --num-ctx <tokens>, --vision-model, --host,
+     --model, --session <name>, --print "prompt".
 
 User JSON: ``system_prompt`` replaces the built-in system text when set.
            ``vault_instructions`` is always appended after that base for
@@ -107,6 +113,10 @@ def format_stats(messages: list[dict[str, Any]]) -> str:
     parts = summary + [
         f'model: {ctx.user.ollama_model}',
         f'vision: {active_vision_model()}',
+        f'num_ctx: {ctx.num_ctx:,} ({"explicit" if ctx.explicit_num_ctx else "server/Modelfile"})'
+        if ctx.num_ctx > 0
+        else 'num_ctx: server default (use /num-ctx <tokens> to set)',
+        f'stream: {"on" if ctx.stream_answers else "off"} | think: {"on" if ctx.think_enabled else "off"}',
         f'vault: {ctx.vault_path.resolve()}',
         f'ollama: {ctx.user.ollama_host}',
         f'session: {ctx.history_path}',
@@ -258,8 +268,7 @@ def handle_prefixed_command(user_input: str) -> bool:
             ctx.num_ctx = fetch_model_context_length(
                 ctx.ollama_client,
                 argument,
-                configured_num_ctx=ctx.user.ollama_num_ctx,
-                default_runtime_cap=ctx.defaults.model.default_runtime_num_ctx,
+                configured_num_ctx=ctx.user.ollama_num_ctx if ctx.explicit_num_ctx else 0,
             )
             ctx.last_prompt_tokens = 0
             ui.print_info(f'Chat model switched to {argument}.')
@@ -275,6 +284,65 @@ def handle_prefixed_command(user_input: str) -> bool:
             refresh_repl_toolbar()
         else:
             ui.print_error(f'Usage: {VISION_MODEL_COMMAND} <model-name>')
+        return True
+
+    if command == NUM_CTX_COMMAND:
+        if not argument:
+            if ctx.num_ctx > 0:
+                source = 'explicit' if ctx.explicit_num_ctx else 'server/Modelfile'
+                ui.print_info(f'Current num_ctx: {ctx.num_ctx:,} ({source}). Usage: /num-ctx <tokens|auto>')
+            else:
+                ui.print_info('Current num_ctx: server default. Usage: /num-ctx <tokens|auto>')
+            return True
+        if argument.lower() in {'auto', '0', 'default'}:
+            ctx.user = replace(ctx.user, ollama_num_ctx=0)
+            ctx.explicit_num_ctx = False
+            ctx.num_ctx = fetch_model_context_length(ctx.ollama_client, ctx.user.ollama_model)
+            ctx.last_prompt_tokens = 0
+            ui.print_info(
+                f'Context window reset to Ollama default'
+                + (f' ({ctx.num_ctx:,} tokens).' if ctx.num_ctx > 0 else '.'),
+            )
+            refresh_repl_toolbar()
+            return True
+        if argument.isdigit() and int(argument) > 0:
+            value = int(argument)
+            ctx.user = replace(ctx.user, ollama_num_ctx=value)
+            ctx.num_ctx = value
+            ctx.explicit_num_ctx = True
+            ctx.last_prompt_tokens = 0
+            ui.print_info(f'Context window set to {value:,} tokens.')
+            refresh_repl_toolbar()
+            return True
+        ui.print_error(f'Usage: {NUM_CTX_COMMAND} <positive-integer|auto>')
+        return True
+
+    if command == STREAM_COMMAND:
+        arg_lower = argument.lower()
+        if not arg_lower:
+            ctx.stream_answers = not ctx.stream_answers
+        elif arg_lower in {'on', 'true', '1'}:
+            ctx.stream_answers = True
+        elif arg_lower in {'off', 'false', '0'}:
+            ctx.stream_answers = False
+        else:
+            ui.print_error(f'Usage: {STREAM_COMMAND} [on|off]')
+            return True
+        ui.print_info(f'Answer streaming {"enabled" if ctx.stream_answers else "disabled"}.')
+        return True
+
+    if command == THINK_COMMAND:
+        arg_lower = argument.lower()
+        if not arg_lower:
+            ctx.think_enabled = not ctx.think_enabled
+        elif arg_lower in {'on', 'true', '1'}:
+            ctx.think_enabled = True
+        elif arg_lower in {'off', 'false', '0'}:
+            ctx.think_enabled = False
+        else:
+            ui.print_error(f'Usage: {THINK_COMMAND} [on|off]')
+            return True
+        ui.print_info(f'Reasoning display {"enabled" if ctx.think_enabled else "disabled"}.')
         return True
 
     ui.print_error(f"Unknown command '{command}'. Type /help for available commands.")

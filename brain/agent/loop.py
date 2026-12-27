@@ -58,6 +58,7 @@ def run_agent(
     """
     ctx = get_context()
     ctx.vision_model_override = vision_model.strip()
+    ctx.think_enabled = think
     if stream_answers is not None:
         ctx.stream_answers = stream_answers
     else:
@@ -109,7 +110,7 @@ def run_agent(
         messages.extend(trimmed)
         run_tool_loop(
             messages,
-            think,
+            ctx.think_enabled,
             empty_fallback,
             on_event=on_event,
             print_mode=print_mode,

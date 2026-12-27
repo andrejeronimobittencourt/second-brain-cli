@@ -186,7 +186,7 @@ def agent_chat(
         'tools': TOOL_LIST,
         'stream': True,
     }
-    if ctx.num_ctx > 0:
+    if ctx.explicit_num_ctx and ctx.num_ctx > 0:
         kwargs['options'] = {'num_ctx': ctx.num_ctx}
     if think:
         kwargs['think'] = True

@@ -73,10 +73,12 @@ If `second_brain_user.json` is missing, the app still starts but uses factory de
 | `ollama_host` | Ollama API base URL (default `http://127.0.0.1:11434`). |
 | `ollama_model` | Default chat model tag (e.g. `gemma4:latest`; use whatever you have pulled). |
 | `ollama_vision_model` | Optional; if empty, `read_image` falls back to `ollama_model` (see below). |
+| `ollama_num_ctx` | Optional context window in tokens (e.g. `16384`, `32768`; `0` = use Ollama server / Modelfile default). |
 | `history_filename` | Session file name (default `.agent_history.json`, resolved under the vault path). |
 | `note_encoding` | Text encoding for note I/O (default `utf-8`). |
 | `system_prompt` | Optional. Replaces the built-in system prompt when set. |
 | `vault_instructions` | Optional. Extra rules appended each session (vault layout, link style, etc.). |
+| `max_context_messages`, `max_tool_rounds`, `max_tool_result_bytes`, `max_tool_result_lines`, `context_fill_ratio`, `vision_timeout_seconds`, `stream_answers` | Optional runtime tuning overrides (`0` / `0.0` / `null` uses built-in defaults). |
 | `log_level` | e.g. `DEBUG`, `INFO`, `WARNING` (default effective level is `WARNING`). |
 | `log_file` | Optional path for `brain` logger file output. |
 
@@ -113,6 +115,7 @@ python agent.py [--config FILE] [--resume] [--think] [--vision-model MODEL]
 | `--vision-model` | Override the model used for `read_image` for this run only. |
 | `--host` | Override `ollama_host` for this run. |
 | `--model` | Override `ollama_model` for this run. |
+| `--num-ctx` | Override Ollama context window size in tokens for this run (`0` = server default). |
 | `--session` | Use a named session under `{vault}/.agent_sessions/` instead of the default history file. |
 | `--stream` / `--no-stream` | Stream answer tokens live as they are generated (`--stream`, default), or buffer and display the full answer at the end (`--no-stream`). |
 | `--print` | Run one prompt and print the answer to stdout (no interactive REPL). |
@@ -142,6 +145,9 @@ Precedence for the vision model is: **`--vision-model`** / **`/vision-model`** â
 | `/search <term>` | Vault text search (no LLM) |
 | `/model <name>` | Switch chat model |
 | `/vision-model <name>` | Switch vision model |
+| `/num-ctx <tokens\|auto>` | Adjust Ollama context window live (or `auto` for server default) |
+| `/stream [on\|off]` | Toggle or set live answer streaming |
+| `/think [on\|off]` | Toggle or set reasoning display |
 | `/exit` | Save and exit (`/quit`, `/bye`) |
 
 ### Scripting
