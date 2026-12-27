@@ -50,6 +50,7 @@ class MockOllamaClient:
                 yield {
                     'message': item.get('message'),
                     'prompt_eval_count': item.get('prompt_eval_count'),
+                    'done_reason': item.get('done_reason'),
                 }
 
             return _iter()

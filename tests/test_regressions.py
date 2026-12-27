@@ -290,3 +290,57 @@ def test_outgoing_messages_strip_thinking_and_pass_num_ctx(ctx):
     set_context(ctx)
     agent_chat([{'role': 'user', 'content': 'hi'}], False)
     assert 'options' not in client2.chat.call_args.kwargs
+
+
+def test_done_reason_length_empty_reply_triggers_compact_retry(ctx_compress):
+    client = MockOllamaClient()
+    # First reply: empty content + done_reason='length' with unknown num_ctx=0
+    client.queue_response({
+        'message': {'role': 'assistant', 'content': ''},
+        'done_reason': 'length',
+        'prompt_eval_count': 4096,
+    })
+    # Summarizer reply
+    client.queue_response({
+        'message': {'role': 'assistant', 'content': 'Prior summary.'},
+    })
+    # Retry reply succeeds
+    client.queue_response({
+        'message': {'role': 'assistant', 'content': 'Full recovered answer.'},
+        'done_reason': 'stop',
+        'prompt_eval_count': 500,
+    })
+    ctx_compress.ollama_client = client
+    ctx_compress.num_ctx = 0
+    set_context(ctx_compress)
+    messages = [
+        {'role': 'system', 'content': 'sys'},
+        {'role': 'user', 'content': 'q1'},
+        {'role': 'assistant', 'content': 'a1'},
+        {'role': 'user', 'content': 'q2'},
+    ]
+    run_tool_loop(messages, False, 'empty', print_mode=True)
+    assert any('Full recovered answer.' in (m.get('content') or '') for m in messages)
+
+
+def test_done_reason_length_partial_reply_warns_user(ctx, monkeypatch):
+    notices: list[str] = []
+    monkeypatch.setattr('brain.ui.render.print_info', notices.append)
+    monkeypatch.setattr('brain.ui.render.print_agent', lambda _msg: None)
+
+    client = MockOllamaClient()
+    client.queue_response({
+        'message': {'role': 'assistant', 'content': '{"cut_off":'},
+        'done_reason': 'length',
+        'prompt_eval_count': 4000,
+    })
+    ctx.ollama_client = client
+    ctx.num_ctx = 4096
+    set_context(ctx)
+    run_tool_loop(
+        [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'show json'}],
+        False,
+        'empty',
+        print_mode=False,
+    )
+    assert any('truncated' in msg and '/num-ctx' in msg for msg in notices)

@@ -6,6 +6,7 @@ import logging
 import sys
 from typing import Any
 
+from brain.core.bootstrap import fetch_model_context_length
 from brain.core.context import get_context
 from brain.core.messages import msg_to_dict
 from brain.core.retry import retry_call
@@ -338,6 +339,13 @@ def agent_chat(
         ) or 0
         if prompt_tokens:
             ctx.last_prompt_tokens = int(prompt_tokens)
+            if ctx.num_ctx == 0:
+                detected_ctx = fetch_model_context_length(
+                    ctx.ollama_client,
+                    ctx.user.ollama_model,
+                )
+                if detected_ctx > 0:
+                    ctx.num_ctx = detected_ctx
             refresh = ctx.repl_ui_refresh
             if refresh is not None:
                 refresh()

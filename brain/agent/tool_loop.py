@@ -98,17 +98,23 @@ def run_tool_loop(
         raw_msg = response.get('message') or response
         message = msg_to_dict(raw_msg)
         assistant_text = str(message.get('content') or '')
+        done_reason = str(response.get('done_reason') or '').lower()
         tool_calls = _normalize_tool_calls(message.get('tool_calls'))
 
-        # Only treat an empty non-tool reply at near-full prompt as silent overflow.
-        # Never match overflow regexes against normal assistant prose.
+        # Treat an empty non-tool reply with done_reason=='length' (or near-full
+        # prompt) as context overflow so we compact and retry even if num_ctx was
+        # unknown at startup.
+        hit_empty_length_limit = done_reason == 'length' and not assistant_text.strip()
         if (
             not tool_calls
             and not overflow_attempted
-            and is_silent_overflow(
-                ctx.last_prompt_tokens,
-                ctx.num_ctx,
-                assistant_text,
+            and (
+                hit_empty_length_limit
+                or is_silent_overflow(
+                    ctx.last_prompt_tokens,
+                    ctx.num_ctx,
+                    assistant_text,
+                )
             )
         ):
             overflow_attempted = True
@@ -141,6 +147,13 @@ def run_tool_loop(
                 was_streamed=was_streamed,
                 content_echoed_to_tty=content_echoed_to_tty,
             )
+            if done_reason == 'length' and visible and not print_mode:
+                ctx_label = f'{ctx.num_ctx:,}' if ctx.num_ctx > 0 else 'server default'
+                ui.print_info(
+                    f'Response truncated at Ollama context limit ({ctx_label}). '
+                    'Use /num-ctx <tokens> (e.g. /num-ctx 16384) or set ollama_num_ctx '
+                    'in second_brain_user.json.',
+                )
             emit_agent_event(on_event, 'turn_end')
             break
 
