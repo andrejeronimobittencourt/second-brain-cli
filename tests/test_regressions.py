@@ -193,3 +193,65 @@ def test_strip_terminal_escapes_blocks_ansi_and_osc():
 
     payload = 'ok\x1b[2J\x1b]8;;https://evil.example\x07click\x1b]8;;\x07\nline2'
     assert strip_terminal_escapes(payload) == 'okclick\nline2'
+
+
+def test_stream_answers_flag_controls_interactive_streaming(ctx, monkeypatch):
+    from brain.agent import tool_loop as tl
+
+    captured_stream_flags: list[bool] = []
+
+    def _fake_agent_chat(messages, think, *, stream_answers=False, print_mode=False):
+        captured_stream_flags.append(stream_answers)
+        return {'message': {'role': 'assistant', 'content': 'Done.'}}, False, False
+
+    monkeypatch.setattr(tl, 'agent_chat', _fake_agent_chat)
+
+    ctx.stream_answers = False
+    tl.run_tool_loop(
+        [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'hi'}],
+        False,
+        'empty',
+        interactive=True,
+    )
+    ctx.stream_answers = True
+    tl.run_tool_loop(
+        [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'hi'}],
+        False,
+        'empty',
+        interactive=True,
+    )
+    assert captured_stream_flags == [False, True]
+
+
+def test_gemma_channel_thought_leak_is_stripped(ctx):
+    from brain.core.sanitize import sanitize_assistant_text
+
+    raw = '<|channel>thought\nActual reasoning.<channel|>'
+    cleaned = sanitize_assistant_text(raw, ctx)
+    assert '<|channel>' not in cleaned
+    assert '<channel|>' not in cleaned
+    assert cleaned == 'Actual reasoning.'
+
+
+def test_outgoing_messages_strip_thinking_and_pass_num_ctx(ctx):
+    from brain.agent.ollama_chat import _sanitize_messages, agent_chat
+
+    cleaned = _sanitize_messages([
+        {
+            'role': 'assistant',
+            'content': 'Hello',
+            'thinking': 'secret old reasoning',
+            'images': None,
+            'tool_name': None,
+            'tool_calls': None,
+        },
+    ])
+    assert cleaned == [{'role': 'assistant', 'content': 'Hello'}]
+
+    client = MockOllamaClient()
+    client.queue_response({'message': {'role': 'assistant', 'content': 'Hi'}})
+    ctx.ollama_client = client
+    ctx.num_ctx = 16384
+    set_context(ctx)
+    agent_chat([{'role': 'user', 'content': 'hi'}], False)
+    assert client.chat.call_args.kwargs['options'] == {'num_ctx': 16384}

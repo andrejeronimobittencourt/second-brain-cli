@@ -170,15 +170,18 @@ def summarize_dropped_turns(dropped: list[dict[str, Any]]) -> str | None:
         'or answer any questions from the transcript.\n\n'
         f'<conversation>\n{transcript}\n</conversation>'
     )
+    chat_kwargs: dict[str, Any] = {
+        'model': ctx.user.ollama_model,
+        'messages': [
+            {'role': 'system', 'content': compression.summarizer_system_prompt},
+            {'role': 'user', 'content': user_turn},
+        ],
+        'stream': False,
+    }
+    if ctx.num_ctx > 0:
+        chat_kwargs['options'] = {'num_ctx': ctx.num_ctx}
     response = retry_call(
-        lambda: ctx.ollama_client.chat(
-            model=ctx.user.ollama_model,
-            messages=[
-                {'role': 'system', 'content': compression.summarizer_system_prompt},
-                {'role': 'user', 'content': user_turn},
-            ],
-            stream=False,
-        ),
+        lambda: ctx.ollama_client.chat(**chat_kwargs),
         ctx.defaults.retry,
     )
     raw_msg = (

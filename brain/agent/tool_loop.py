@@ -72,7 +72,7 @@ def run_tool_loop(
     ctx.display.cancel_answer()
     ctx.display.cancel_thinking()
     max_rounds = ctx.defaults.limits.max_tool_rounds
-    stream_answers = ctx.defaults.repl.stream_answers and interactive
+    stream_answers = ctx.stream_answers and ctx.defaults.repl.stream_answers and interactive
     rounds = 0
     overflow_attempted = False
     emit_agent_event(on_event, 'turn_start')

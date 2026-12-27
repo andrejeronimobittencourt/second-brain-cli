@@ -29,20 +29,30 @@ except ImportError:
     RICH_AVAILABLE = False
 
 
-def fetch_model_context_length(client: Any, model: str) -> int:
+def fetch_model_context_length(
+    client: Any,
+    model: str,
+    *,
+    configured_num_ctx: int = 0,
+    default_runtime_cap: int = 0,
+) -> int:
     """
-    Return the context-window size for *model* as reported by Ollama.
+    Return the effective runtime context-window size for *model*.
 
-    Checks ``parameters`` (a multi-line string such as ``"num_ctx 4096"`` or a
-    dict) first, then falls back to ``model_info`` keys matching
-    ``context_length`` or ``*.context_length`` (e.g. ``gemma4.context_length``,
-    ``qwen2.context_length``, ``llama.context_length``). Returns ``0`` if
-    unavailable.
+    Precedence:
+    1. Explicit ``configured_num_ctx`` from user JSON.
+    2. Explicit ``num_ctx`` in the model's Modelfile ``parameters``.
+    3. Architecture ``*.context_length`` from ``model_info``, capped to
+       ``default_runtime_cap`` when set so we pass an explicit, VRAM-safe
+       ``options.num_ctx`` instead of letting Ollama silently default to 4096.
     """
+    if configured_num_ctx > 0:
+        return configured_num_ctx
+
     try:
         info = client.show(model)
     except Exception:
-        return 0
+        return default_runtime_cap if default_runtime_cap > 0 else 0
 
     params = info.get('parameters') if isinstance(info, dict) else getattr(info, 'parameters', None)
     if isinstance(params, str):
@@ -63,11 +73,14 @@ def fetch_model_context_length(client: Any, model: str) -> int:
             if key == 'context_length' or key.endswith('.context_length'):
                 if value is not None:
                     try:
-                        return int(value)
+                        arch_ctx = int(value)
+                        if default_runtime_cap > 0:
+                            return min(arch_ctx, default_runtime_cap)
+                        return arch_ctx
                     except (TypeError, ValueError):
                         continue
 
-    return 0
+    return default_runtime_cap if default_runtime_cap > 0 else 0
 
 
 def _extract_local_model_names(model_list: Any) -> set[str]:
@@ -182,7 +195,12 @@ def bootstrap(
         )
         sys.exit(1)
 
-    num_ctx = fetch_model_context_length(client, user.ollama_model)
+    num_ctx = fetch_model_context_length(
+        client,
+        user.ollama_model,
+        configured_num_ctx=user.ollama_num_ctx,
+        default_runtime_cap=defaults.model.default_runtime_num_ctx,
+    )
     channel_leak = re.compile(defaults.model.channel_leak_regex, re.IGNORECASE)
 
     ctx = ApplicationContext(

@@ -54,6 +54,8 @@ class ApplicationContext:
     repl_display: ReplDisplaySink | None = None
     # True during ``--print`` one-shot CLI (no interactive REPL).
     print_mode: bool = False
+    # True to stream answer tokens live in the REPL; False to render only at the end.
+    stream_answers: bool = True
     # Single-owner display layer (REPL, Rich, plain TTY, or null before startup).
     display: Any = None
 

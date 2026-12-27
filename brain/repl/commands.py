@@ -51,7 +51,8 @@ Input (interactive REPL):
 With --think: Reasoning panel before the final answer (not tool-planning steps).
 
 CLI: --config <file>  (or env SECOND_BRAIN_USER_CONFIG), --think, --resume,
-     --vision-model, --host, --model, --session <name>, --print "prompt".
+     --stream / --no-stream, --vision-model, --host, --model, --session <name>,
+     --print "prompt".
 
 User JSON: ``system_prompt`` replaces the built-in system text when set.
            ``vault_instructions`` is always appended after that base for
@@ -254,7 +255,12 @@ def handle_prefixed_command(user_input: str) -> bool:
     if command == MODEL_COMMAND:
         if argument:
             ctx.user = replace(ctx.user, ollama_model=argument)
-            ctx.num_ctx = fetch_model_context_length(ctx.ollama_client, argument)
+            ctx.num_ctx = fetch_model_context_length(
+                ctx.ollama_client,
+                argument,
+                configured_num_ctx=ctx.user.ollama_num_ctx,
+                default_runtime_cap=ctx.defaults.model.default_runtime_num_ctx,
+            )
             ctx.last_prompt_tokens = 0
             ui.print_info(f'Chat model switched to {argument}.')
             refresh_repl_toolbar()

@@ -86,6 +86,15 @@ def main() -> None:
         dest='print_prompt',
         help='Run one prompt and print the answer to stdout (no interactive REPL).',
     )
+    parser.add_argument(
+        '--stream',
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            'Stream answer tokens as they are generated (--stream, default) or '
+            'wait and render the full answer at the end (--no-stream).'
+        ),
+    )
     cli = parser.parse_args()
 
     cfg_arg = Path(cli.config).expanduser().resolve() if cli.config.strip() else None
@@ -113,6 +122,7 @@ def main() -> None:
         think=cli.think,
         vision_model=cli.vision_model,
         print_prompt=cli.print_prompt.strip(),
+        stream_answers=cli.stream,
     )
     sys.exit(exit_code)
 

@@ -114,6 +114,7 @@ python agent.py [--config FILE] [--resume] [--think] [--vision-model MODEL]
 | `--host` | Override `ollama_host` for this run. |
 | `--model` | Override `ollama_model` for this run. |
 | `--session` | Use a named session under `{vault}/.agent_sessions/` instead of the default history file. |
+| `--stream` / `--no-stream` | Stream answer tokens live as they are generated (`--stream`, default), or buffer and display the full answer at the end (`--no-stream`). |
 | `--print` | Run one prompt and print the answer to stdout (no interactive REPL). |
 
 ## Environment variables

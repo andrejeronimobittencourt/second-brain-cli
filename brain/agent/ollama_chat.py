@@ -134,13 +134,24 @@ def finalize_assistant_answer(
 
 
 def _sanitize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip lone surrogates from message content strings before JSON encoding."""
+    """
+    Prepare messages for Ollama JSON serialization:
+    - Strip lone surrogates from content strings.
+    - Drop historical ``thinking`` and null metadata fields so prior chain-of-thought
+      does not bloat the prompt or confuse chat templates.
+    """
     sanitized: list[dict[str, Any]] = []
     for msg in messages:
+        clean: dict[str, Any] = {'role': msg.get('role', 'user')}
         content = msg.get('content')
         if isinstance(content, str) and any('\uD800' <= ch <= '\uDFFF' for ch in content):
-            msg = {**msg, 'content': content.encode('utf-8', errors='replace').decode('utf-8')}
-        sanitized.append(msg)
+            content = content.encode('utf-8', errors='replace').decode('utf-8')
+        clean['content'] = content if content is not None else ''
+        if msg.get('tool_calls'):
+            clean['tool_calls'] = msg['tool_calls']
+        if msg.get('name'):
+            clean['name'] = msg['name']
+        sanitized.append(clean)
     return sanitized
 
 
@@ -175,6 +186,8 @@ def agent_chat(
         'tools': TOOL_LIST,
         'stream': True,
     }
+    if ctx.num_ctx > 0:
+        kwargs['options'] = {'num_ctx': ctx.num_ctx}
     if think:
         kwargs['think'] = True
 

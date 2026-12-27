@@ -20,6 +20,7 @@ class UserConfig:
     ollama_host: str = 'http://127.0.0.1:11434'
     ollama_model: str = 'gemma4:latest'
     ollama_vision_model: str = ''
+    ollama_num_ctx: int = 0
     history_filename: str = '.agent_history.json'
     note_encoding: str = 'utf-8'
     system_prompt: str = ''
@@ -31,11 +32,15 @@ class UserConfig:
     def from_dict(cls, config_dict: dict[str, Any]) -> UserConfig:
         """Build from a JSON object, ignoring unknown keys and ``_`` comments."""
         allowed = {field_info.name for field_info in fields(cls)}
+        int_fields = {'ollama_num_ctx'}
         kwargs: dict[str, Any] = {}
         for key, value in config_dict.items():
             if key.startswith('_') or key not in allowed:
                 continue
-            if not isinstance(value, str):
+            if key in int_fields:
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise ValueError(f'User config key {key!r} must be a non-negative integer.')
+            elif not isinstance(value, str):
                 raise ValueError(f'User config key {key!r} must be a string.')
             kwargs[key] = value
         return cls(**kwargs)

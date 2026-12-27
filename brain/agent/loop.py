@@ -41,6 +41,7 @@ def run_agent(
     vision_model: str = '',
     *,
     print_prompt: str = '',
+    stream_answers: bool | None = None,
     on_event: EventHandler | None = None,
 ) -> int:
     """
@@ -57,6 +58,10 @@ def run_agent(
     """
     ctx = get_context()
     ctx.vision_model_override = vision_model.strip()
+    if stream_answers is not None:
+        ctx.stream_answers = stream_answers
+    else:
+        ctx.stream_answers = ctx.defaults.repl.stream_answers
     print_mode = bool(print_prompt.strip())
     ctx.print_mode = print_mode
     if print_mode:
